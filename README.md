@@ -13,6 +13,33 @@ A native macOS coding-agent orchestrator built in Rust (`gpui`), paired with a T
 
 Every project runs inside its own git worktree and moves through six harness-enforced phases:
 
+```mermaid
+flowchart TD
+    Start([New Project / Task]) --> Scope["1. Scoping<br/>Mandatory brain_recall + read repo"]
+    Scope -->|Questions or decisions| ScopePopup[/"Blocker Popup<br/>(per-question inputs & options)"/]
+    ScopePopup -->|User submits| Scope
+    Scope -->|project_finalize_scope<br/>loads AGENTS.md & tickets| Exec["2. Executing (Orchestrator)<br/>bash/edit/write blocked on main agent"]
+
+    Exec -->|Parallel dispatch<br/>required Settings template| Workers["Worker Subagents<br/>(shared git worktree + safeguards)"]
+    Workers -->|Worker evidence recorded| Exec
+    Exec -->|Genuine blocker<br/>fresh brain_recall gate first| ExecPopup[/"Blocker Popup<br/>(sidebar Blocked badge)"/]
+    ExecPopup -->|User resolves| Exec
+    Exec -->|project_start_review<br/>all tickets done + checks pass| Review["3. Reviewing (Dragonfly Fan-Out)<br/>Correctness · Simplify · Deploy · Comments · Dedup · Tests"]
+
+    Review -->|Blocking findings or failed checks<br/>up to 3 autonomous cycles| AutoFix["Auto-Fix Subagent<br/>(Implementer + re-verify)"]
+    AutoFix --> Review
+    Review -->|0 blocking + checks pass| ReviewPopup[/"User Sign-Off Popup<br/>(Approve PR stack / Done locally / Request changes)"/]
+
+    ReviewPopup -->|Request changes| Exec
+    ReviewPopup -->|Done locally| Done([6. Completed])
+    ReviewPopup -->|Approve & prepare PR stack| Stack["4. Stacking<br/>Atomic branches + per-commit tests & rules"]
+
+    Stack -->|All commits verified| PubPopup[/"Publish Confirmation Popup<br/>(Publish draft PRs / Keep local)"/]
+    PubPopup -->|Keep local branches| Done
+    PubPopup -->|Approved| Publish["5. Publishing<br/>github_publish_stack (--force-with-lease + Draft PRs)"]
+    Publish --> Done
+```
+
 1. **Scoping** — Requires Brain recall (`brain_recall`), ingests `AGENTS.md` / `CLAUDE.md` rules, and surfaces questions via structured blocker popups instead of plain text.
 2. **Executing** — Main chat acts strictly as an orchestrator (`bash`/`edit`/`write` are blocked); assigns tickets to configured worker subagents in parallel and enforces worker evidence before marking tickets `done`.
 3. **Reviewing** — Runs a parallel Dragonfly-style fan-out review (`correctness`, `simplification`, `deploy-edge`, `comments`, `dedup`, `tests`) with per-specialist model routing, confidence filtering, up to 3 autonomous fix-and-verify cycles, and user sign-off.
