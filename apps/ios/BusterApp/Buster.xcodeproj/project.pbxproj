@@ -1,0 +1,252 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 60;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		B05700000000000000000001 /* BusterApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B05700000000000000000011 /* BusterApp.swift */; };
+		B05700000000000000000002 /* BusterRemoteUI in Frameworks */ = {isa = PBXBuildFile; productRef = B05700000000000000000071 /* BusterRemoteUI */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		B05700000000000000000010 /* Buster.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Buster.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		B05700000000000000000011 /* BusterApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BusterApp.swift; sourceTree = "<group>"; };
+		B05700000000000000000012 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		B05700000000000000000031 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B05700000000000000000002 /* BusterRemoteUI in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		B05700000000000000000020 = {
+			isa = PBXGroup;
+			children = (
+				B05700000000000000000021 /* Buster */,
+				B05700000000000000000022 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		B05700000000000000000021 /* Buster */ = {
+			isa = PBXGroup;
+			children = (
+				B05700000000000000000011 /* BusterApp.swift */,
+				B05700000000000000000012 /* Info.plist */,
+			);
+			path = Buster;
+			sourceTree = "<group>";
+		};
+		B05700000000000000000022 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				B05700000000000000000010 /* Buster.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		B05700000000000000000040 /* Buster */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B05700000000000000000060 /* Build configuration list for PBXNativeTarget "Buster" */;
+			buildPhases = (
+				B05700000000000000000030 /* Sources */,
+				B05700000000000000000031 /* Frameworks */,
+				B05700000000000000000032 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = Buster;
+			packageProductDependencies = (
+				B05700000000000000000071 /* BusterRemoteUI */,
+			);
+			productName = Buster;
+			productReference = B05700000000000000000010 /* Buster.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		B05700000000000000000050 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1500;
+				LastUpgradeCheck = 1500;
+				TargetAttributes = {
+					B05700000000000000000040 = {
+						CreatedOnToolsVersion = 15.0;
+					};
+				};
+			};
+			buildConfigurationList = B05700000000000000000061 /* Build configuration list for PBXProject "Buster" */;
+			compatibilityVersion = "Xcode 15.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = B05700000000000000000020;
+			packageReferences = (
+				B05700000000000000000070 /* XCLocalSwiftPackageReference "../BusterKit" */,
+			);
+			productRefGroup = B05700000000000000000022 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				B05700000000000000000040 /* Buster */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		B05700000000000000000032 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		B05700000000000000000030 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B05700000000000000000001 /* BusterApp.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		B05700000000000000000080 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		B05700000000000000000081 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		B05700000000000000000082 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Buster/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.buster.ios;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		B05700000000000000000083 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Buster/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.buster.ios;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		B05700000000000000000060 /* Build configuration list for PBXNativeTarget "Buster" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B05700000000000000000082 /* Debug */,
+				B05700000000000000000083 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		B05700000000000000000061 /* Build configuration list for PBXProject "Buster" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B05700000000000000000080 /* Debug */,
+				B05700000000000000000081 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		B05700000000000000000070 /* XCLocalSwiftPackageReference "../BusterKit" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../BusterKit;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		B05700000000000000000071 /* BusterRemoteUI */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = B05700000000000000000070 /* XCLocalSwiftPackageReference "../BusterKit" */;
+			productName = BusterRemoteUI;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = B05700000000000000000050 /* Project object */;
+}

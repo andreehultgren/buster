@@ -1,0 +1,17 @@
+/target
+.DS_Store
+.env
+.env.*
+*.local.toml
+config.local.toml
+
+# iOS / SwiftPM
+apps/ios/**/.build/
+apps/ios/**/xcuserdata/
+apps/ios/**/DerivedData/
+apps/ios/**/Local.xcconfig
+apps/ios/**/LocalServers.plist
+*.xcuserstate
+
+# Scratch copy of the daemon used while buster-dev is live
+apps/ios/.daemon-staging/
