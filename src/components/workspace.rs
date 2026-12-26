@@ -30,9 +30,11 @@ pub fn render_workspace(app: &BusterApp, cx: &mut Context<BusterApp>) -> impl In
         Some((
             project.id.clone(),
             project.name.clone(),
+            subagent.id.clone(),
             subagent.name.clone(),
             subagent.kind.label(),
-            subagent.status.label(),
+            subagent.status,
+            subagent.template_id.clone(),
         ))
     });
     let active_phase_banner = if active_subagent_banner.is_none() {
@@ -185,7 +187,24 @@ pub fn render_workspace(app: &BusterApp, cx: &mut Context<BusterApp>) -> impl In
                         .flex_col()
                         .when_some(
                             active_subagent_banner.filter(|_| app.active_view == ActiveView::Chat),
-                            |column, (project_id, parent_name, sub_name, kind_label, status_label)| {
+                            |column,
+                             (
+                                project_id,
+                                parent_name,
+                                sub_id,
+                                sub_name,
+                                kind_label,
+                                sub_status,
+                                template_id,
+                            )| {
+                                let delete_project_id = project_id.clone();
+                                let delete_sub_id = sub_id;
+                                let sub_dot_color = match sub_status {
+                                    SubagentStatus::Running => Theme::accent_caution(),
+                                    SubagentStatus::Completed => rgb(0x5fa876).into(),
+                                    SubagentStatus::Failed => rgb(0xd45b5b).into(),
+                                    SubagentStatus::Idle => Theme::text_subtle(),
+                                };
                                 column.child(
                                     div()
                                         .w_full()
@@ -206,44 +225,121 @@ pub fn render_workspace(app: &BusterApp, cx: &mut Context<BusterApp>) -> impl In
                                                 .gap(px(8.0))
                                                 .child(
                                                     div()
+                                                        .size(px(7.0))
+                                                        .flex_none()
+                                                        .rounded_full()
+                                                        .bg(sub_dot_color),
+                                                )
+                                                .child(
+                                                    div()
                                                         .text_size(px(13.0))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(Theme::text_primary())
                                                         .child(format!("@{sub_name}")),
                                                 )
-                                                .child(
-                                                    div()
-                                                        .px(px(6.0))
-                                                        .py(px(1.0))
-                                                        .rounded(px(5.0))
-                                                        .bg(Theme::sidebar_item_active())
-                                                        .text_size(px(11.0))
-                                                        .text_color(Theme::text_secondary())
-                                                        .child(format!("{kind_label} · {status_label}")),
-                                                ),
+                                                .when_some(template_id, |row, profile| {
+                                                    row.child(
+                                                        div()
+                                                            .px(px(6.0))
+                                                            .py(px(1.0))
+                                                            .rounded(px(5.0))
+                                                            .bg(Theme::sidebar_item_active())
+                                                            .text_size(px(11.0))
+                                                            .text_color(Theme::text_secondary())
+                                                            .child(profile),
+                                                    )
+                                                })
+                                                .when(sub_status == SubagentStatus::Running, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .px(px(7.0))
+                                                            .py(px(1.0))
+                                                            .rounded(px(5.0))
+                                                            .bg(rgba(0xe0a45824))
+                                                            .border_1()
+                                                            .border_color(rgba(0xe0a45866))
+                                                            .text_size(px(11.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(Theme::accent_caution())
+                                                            .child("Working…"),
+                                                    )
+                                                })
+                                                .when(sub_status != SubagentStatus::Running, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .px(px(6.0))
+                                                            .py(px(1.0))
+                                                            .rounded(px(5.0))
+                                                            .bg(Theme::sidebar_item_active())
+                                                            .text_size(px(11.0))
+                                                            .text_color(Theme::text_secondary())
+                                                            .child(format!(
+                                                                "{kind_label} · {}",
+                                                                sub_status.label()
+                                                            )),
+                                                    )
+                                                }),
                                         )
                                         .child(
                                             div()
-                                                .id("subagent-back-to-project")
-                                                .px(px(9.0))
-                                                .py(px(4.0))
-                                                .rounded(px(6.0))
-                                                .bg(Theme::composer_card_bg())
-                                                .border_1()
-                                                .border_color(Theme::composer_card_border())
-                                                .cursor_pointer()
-                                                .hover(|style| {
-                                                    style.bg(Theme::composer_control_hover())
-                                                })
-                                                .on_click(cx.listener(
-                                                    move |app, _event, window, cx| {
-                                                        app.select_project(&project_id, window, cx);
-                                                    },
-                                                ))
-                                                .text_size(px(12.0))
-                                                .text_color(Theme::text_secondary())
-                                                .child(format!("Back to {parent_name}")),
-                                        ),
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .id("subagent-delete-header-btn")
+                                                        .px(px(8.0))
+                                                        .py(px(4.0))
+                                                        .rounded(px(6.0))
+                                                        .cursor_pointer()
+                                                        .hover(|style| {
+                                                            style.bg(Theme::sidebar_item_hover())
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |app, _event, _window, cx| {
+                                                                app.delete_subagent(
+                                                                    &delete_project_id,
+                                                                    &delete_sub_id,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .text_size(px(11.5))
+                                                        .text_color(rgb(0xd45b5b))
+                                                        .child("Delete"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("subagent-back-to-project")
+                                                        .px(px(9.0))
+                                                        .py(px(4.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(Theme::composer_card_bg())
+                                                        .border_1()
+                                                        .border_color(
+                                                            Theme::composer_card_border(),
+                                                        )
+                                                        .cursor_pointer()
+                                                        .hover(|style| {
+                                                            style.bg(
+                                                                Theme::composer_control_hover(),
+                                                            )
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |app, _event, window, cx| {
+                                                                app.select_project(
+                                                                    &project_id,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .text_size(px(12.0))
+                                                        .text_color(Theme::text_secondary())
+                                                        .child(format!("Back to {parent_name}")),
+                                                ),
+                                        )
                                 )
                             },
                         )

@@ -433,6 +433,26 @@ impl BusterApp {
         cx.notify();
     }
 
+    pub fn delete_group(&mut self, repo_id: &str, group_name: &str, cx: &mut Context<Self>) {
+        let project_ids: Vec<String> = self
+            .state
+            .projects
+            .iter()
+            .filter(|project| {
+                project.repo_id == repo_id && project.group.as_deref() == Some(group_name)
+            })
+            .map(|project| project.id.clone())
+            .collect();
+        for project_id in project_ids {
+            self.state.set_project_group(&project_id, None);
+            self.daemon.send(ClientCommand::SetProjectGroup {
+                project_id,
+                group: None,
+            });
+        }
+        cx.notify();
+    }
+
     pub fn toggle_archived_section(&mut self, cx: &mut Context<Self>) {
         self.archived_open = !self.archived_open;
         cx.notify();

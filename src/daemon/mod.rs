@@ -171,6 +171,14 @@ impl DaemonRuntime {
         snapshot
     }
 
+    pub async fn broadcast_snapshot(&self) -> WorkspaceSnapshot {
+        let snapshot = self.snapshot().await;
+        let _ = self
+            .events_tx
+            .send(ServerEvent::StateChanged(snapshot.clone()));
+        snapshot
+    }
+
     pub fn find_model(&self, model_id: &str) -> ModelDefinition {
         self.config
             .models
@@ -1370,7 +1378,13 @@ async fn execute_turn_into_state(
         tokio::spawn(async move { run_harness(run_context, wif_client, event_tx).await });
 
     let mut collected_text = String::new();
+    let mut last_broadcast = Instant::now() - std::time::Duration::from_secs(1);
+    let mut last_persist = Instant::now() - std::time::Duration::from_secs(2);
     while let Some(event) = event_rx.recv().await {
+        let is_lifecycle_event = matches!(
+            event,
+            AgentStreamEvent::ToolStarted { .. } | AgentStreamEvent::ToolFinished { .. }
+        );
         {
             let mut workspace = runtime.workspace.write().await;
             match event {
@@ -1417,7 +1431,14 @@ async fn execute_turn_into_state(
                 }
             }
         }
-        let _ = runtime.persist_and_broadcast().await;
+        if is_lifecycle_event || last_persist.elapsed() >= std::time::Duration::from_millis(1000) {
+            let _ = runtime.persist_and_broadcast().await;
+            last_persist = Instant::now();
+            last_broadcast = last_persist;
+        } else if last_broadcast.elapsed() >= std::time::Duration::from_millis(50) {
+            let _ = runtime.broadcast_snapshot().await;
+            last_broadcast = Instant::now();
+        }
     }
 
     let (fallback, failed, return_result) = match runner_handle.await {

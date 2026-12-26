@@ -353,7 +353,29 @@ pub fn render_sidebar(
                                         .collect();
                                     let toggle_repo_id = repo_id.clone();
                                     let toggle_group_name = group_name.clone();
+                                    let delete_group_repo_id = repo_id.clone();
+                                    let delete_group_name = group_name.clone();
+                                    let group_row_name = SharedString::from(format!(
+                                        "repo-group-row-{repo_id}-{group_name}"
+                                    ));
+                                    let delete_group_btn_id = SharedString::from(format!(
+                                        "delete-group-{repo_id}-{group_name}"
+                                    ));
                                     let group_count = grouped_projects.len();
+                                    let group_has_blocked = grouped_projects
+                                        .iter()
+                                        .any(|project| project.blocker.is_some());
+                                    let group_has_working = !group_has_blocked
+                                        && grouped_projects.iter().any(|project| {
+                                            project
+                                                .messages
+                                                .last()
+                                                .is_some_and(|message| message.streaming)
+                                                || project
+                                                    .subagents
+                                                    .iter()
+                                                    .any(|sub| sub.status == SubagentStatus::Running)
+                                        });
                                     let active_proj_ref = active_project_id.clone();
                                     let active_sub_ref = active_subagent_id.clone();
 
@@ -366,6 +388,7 @@ pub fn render_sidebar(
                                                 .id(SharedString::from(format!(
                                                     "repo-group-{repo_id}-{group_name}"
                                                 )))
+                                                .group(group_row_name.clone())
                                                 .h(px(26.0))
                                                 .pl(px(20.0))
                                                 .pr(px(8.0))
@@ -421,9 +444,68 @@ pub fn render_sidebar(
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(11.0))
-                                                        .text_color(Theme::text_subtle())
-                                                        .child(group_count.to_string()),
+                                                        .flex_none()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(4.0))
+                                                        .when(collapsed && group_has_blocked, |row| {
+                                                            row.child(
+                                                                div()
+                                                                    .size(px(6.0))
+                                                                    .rounded_full()
+                                                                    .bg(rgb(0xd45b5b)),
+                                                            )
+                                                        })
+                                                        .when(collapsed && group_has_working, |row| {
+                                                            row.child(
+                                                                div()
+                                                                    .size(px(6.0))
+                                                                    .rounded_full()
+                                                                    .bg(Theme::accent_caution()),
+                                                            )
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.0))
+                                                                .text_color(Theme::text_subtle())
+                                                                .child(group_count.to_string()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id(delete_group_btn_id)
+                                                                .size(px(18.0))
+                                                                .rounded(px(4.0))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .opacity(0.0)
+                                                                .group_hover(
+                                                                    group_row_name,
+                                                                    |style| style.opacity(1.0),
+                                                                )
+                                                                .hover(|style| {
+                                                                    style.bg(
+                                                                        Theme::composer_control_hover(),
+                                                                    )
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    move |app,
+                                                                          _event,
+                                                                          _window,
+                                                                          cx| {
+                                                                        cx.stop_propagation();
+                                                                        app.delete_group(
+                                                                            &delete_group_repo_id,
+                                                                            &delete_group_name,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .text_size(px(11.5))
+                                                                .text_color(Theme::text_muted())
+                                                                .child("×"),
+                                                        ),
                                                 ),
                                         )
                                         .when(!collapsed, |column| {
@@ -907,6 +989,10 @@ fn render_project_item(
                 && active_subagent_id == Some(subagent.id.as_str());
             let click_project_id = project_id.clone();
             let click_sub_id = subagent.id.clone();
+            let delete_sub_project_id = project_id.clone();
+            let delete_sub_id = subagent.id.clone();
+            let sub_row_group =
+                SharedString::from(format!("sub-row-{}-{}", project_id, subagent.id));
             let dot_color = match subagent.status {
                 SubagentStatus::Running => Theme::accent_caution(),
                 SubagentStatus::Completed => rgb(0x5fa876).into(),
@@ -918,6 +1004,7 @@ fn render_project_item(
                     "project-sub-{}-{}",
                     project_id, subagent.id
                 )))
+                .group(sub_row_group.clone())
                 .h(px(26.0))
                 .pl(sub_indent)
                 .pr(px(8.0))
@@ -962,17 +1049,49 @@ fn render_project_item(
                 .child(
                     div()
                         .flex_none()
-                        .text_size(px(10.5))
-                        .text_color(if subagent.status == SubagentStatus::Running {
-                            Theme::accent_caution()
-                        } else {
-                            Theme::text_subtle()
-                        })
-                        .child(if subagent.status == SubagentStatus::Running {
-                            "Working"
-                        } else {
-                            subagent.kind.label()
-                        }),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(if subagent.status == SubagentStatus::Running {
+                                    Theme::accent_caution()
+                                } else {
+                                    Theme::text_subtle()
+                                })
+                                .child(if subagent.status == SubagentStatus::Running {
+                                    "Working"
+                                } else {
+                                    subagent.kind.label()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "sidebar-delete-sub-{}-{}",
+                                    project_id, subagent.id
+                                )))
+                                .size(px(18.0))
+                                .rounded(px(4.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .opacity(if is_sub_selected { 0.8 } else { 0.0 })
+                                .group_hover(sub_row_group, |style| style.opacity(1.0))
+                                .hover(|style| style.bg(Theme::composer_control_hover()))
+                                .on_click(cx.listener(move |app, _event, _window, cx| {
+                                    cx.stop_propagation();
+                                    app.delete_subagent(&delete_sub_project_id, &delete_sub_id, cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .path("icons/trash.svg")
+                                        .size(px(11.0))
+                                        .text_color(Theme::text_muted()),
+                                ),
+                        ),
                 )
         }))
         .into_any_element()
