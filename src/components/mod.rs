@@ -27,7 +27,9 @@ use buster::protocol::{
     TailscaleStatus, TicketStatus, TicketsViewData, UpdateSettingsRequest, UpdateTicketRequest,
     WorkspaceSnapshot,
 };
-use buster::state::{ProjectPhase, SubagentKind, SubagentTemplate, WorkspaceState};
+use buster::state::{
+    AnalysisPattern, ProjectPhase, SubagentKind, SubagentTemplate, TaskMode, WorkspaceState,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActiveView {
@@ -81,6 +83,11 @@ actions!(
 pub struct BusterApp {
     state: WorkspaceState,
     models: Vec<ModelSummary>,
+    analysis_patterns: Vec<AnalysisPattern>,
+    new_task_mode: TaskMode,
+    new_task_pattern_id: Option<String>,
+    new_task_title_input: Entity<TextInput>,
+    new_task_prompt_input: Entity<TextInput>,
     tailscale: TailscaleStatus,
     daemon_connected: bool,
     model_menu_open: bool,
@@ -128,18 +135,20 @@ pub struct BusterApp {
     _blocker_question_subscriptions: [Subscription; 3],
     _template_input_subscriptions: [Subscription; 3],
     _palette_input_subscription: Subscription,
+    _new_task_subscriptions: [Subscription; 2],
 }
 
 impl BusterApp {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let composer_input = cx.new(|cx| TextInput::new("Ask Buster anything...", cx));
-        let input_subscription =
-            cx.subscribe(&composer_input, |app, _entity, event: &TextInputEvent, cx| {
+        let input_subscription = cx.subscribe(
+            &composer_input,
+            |app, _entity, event: &TextInputEvent, cx| {
                 let TextInputEvent::Submit(prompt) = event;
                 app.submit_prompt(prompt, cx);
-            });
-        let ticket_input =
-            cx.new(|cx| TextInput::new("Add a local ticket and press Enter...", cx));
+            },
+        );
+        let ticket_input = cx.new(|cx| TextInput::new("Add a local ticket and press Enter...", cx));
         let ticket_input_subscription =
             cx.subscribe(&ticket_input, |app, _entity, event: &TextInputEvent, cx| {
                 let TextInputEvent::Submit(title) = event;
@@ -222,9 +231,29 @@ impl BusterApp {
                 app.execute_first_palette_match(query, cx);
             },
         );
+        let new_task_mode = TaskMode::Coding;
+        let new_task_title_input = cx.new(|cx| TextInput::new_single_line("Title (optional)", cx));
+        let new_task_title_sub = cx.subscribe(
+            &new_task_title_input,
+            |app, _entity, event: &TextInputEvent, cx| {
+                let TextInputEvent::Submit(_) = event;
+                app.submit_new_task(None, cx);
+            },
+        );
+        let new_task_prompt_input = cx.new(|cx| TextInput::new(new_task_mode.placeholder(), cx));
+        let new_task_prompt_sub = cx.subscribe(
+            &new_task_prompt_input,
+            |app, _entity, event: &TextInputEvent, cx| {
+                let TextInputEvent::Submit(prompt) = event;
+                app.submit_new_task(Some(prompt.as_str()), cx);
+            },
+        );
         let (update_tx, mut update_rx) = mpsc::unbounded_channel::<DaemonUpdate>();
         let daemon = DaemonClient::spawn_background_runtime(update_tx);
-        let models = default_models().iter().map(|model| model.summary()).collect();
+        let models = default_models()
+            .iter()
+            .map(|model| model.summary())
+            .collect();
 
         cx.spawn(async move |weak_app, cx| {
             loop {
@@ -252,6 +281,11 @@ impl BusterApp {
         Self {
             state: WorkspaceState::default(),
             models,
+            analysis_patterns: Vec::new(),
+            new_task_mode,
+            new_task_pattern_id: None,
+            new_task_title_input,
+            new_task_prompt_input,
             tailscale: TailscaleStatus::default(),
             daemon_connected: false,
             model_menu_open: false,
@@ -299,6 +333,7 @@ impl BusterApp {
             _blocker_question_subscriptions: blocker_question_subscriptions,
             _template_input_subscriptions: template_input_subscriptions,
             _palette_input_subscription: palette_input_subscription,
+            _new_task_subscriptions: [new_task_title_sub, new_task_prompt_sub],
         }
     }
 
@@ -344,14 +379,129 @@ impl BusterApp {
     fn apply_daemon_snapshot(&mut self, snapshot: WorkspaceSnapshot, cx: &mut Context<Self>) {
         self.state.apply_remote_snapshot(snapshot.workspace);
         self.models = snapshot.models;
+        self.analysis_patterns = snapshot.analysis_patterns;
+        if let Some(selected_id) = self.new_task_pattern_id.as_deref()
+            && !self
+                .analysis_patterns
+                .iter()
+                .any(|pattern| pattern.id == selected_id)
+        {
+            self.new_task_pattern_id = None;
+        }
         self.tailscale = snapshot.tailscale;
         self.daemon_connected = true;
         cx.notify();
     }
 
     pub fn focus_composer(&self, window: &mut Window, cx: &mut App) {
+        let handle = if self.state.active_project_id.is_none() {
+            self.new_task_prompt_input.focus_handle(cx)
+        } else {
+            self.composer_input.focus_handle(cx)
+        };
+        window.focus(&handle, cx);
+    }
+
+    pub fn set_new_task_mode(
+        &mut self,
+        mode: TaskMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.new_task_mode = mode;
+        if mode != TaskMode::Analysis {
+            self.new_task_pattern_id = None;
+        }
+        self.new_task_prompt_input.update(cx, |input, cx| {
+            input.set_placeholder(mode.placeholder(), cx);
+        });
+        let handle = self.new_task_prompt_input.focus_handle(cx);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    pub fn select_new_task_pattern(&mut self, pattern_id: Option<String>, cx: &mut Context<Self>) {
+        self.new_task_pattern_id = pattern_id;
+        cx.notify();
+    }
+
+    pub fn delete_analysis_pattern(&mut self, pattern_id: &str, cx: &mut Context<Self>) {
+        self.analysis_patterns
+            .retain(|pattern| pattern.id != pattern_id);
+        if self.new_task_pattern_id.as_deref() == Some(pattern_id) {
+            self.new_task_pattern_id = None;
+        }
+        self.daemon
+            .send(ClientCommand::DeleteAnalysisPattern(pattern_id.to_string()));
+        cx.notify();
+    }
+
+    pub fn trigger_submit_new_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = self.new_task_prompt_input.read(cx).text_snapshot();
+        if prompt.trim().is_empty() {
+            let handle = self.new_task_prompt_input.focus_handle(cx);
+            window.focus(&handle, cx);
+            return;
+        }
+        self.submit_new_task(Some(prompt.as_str()), cx);
+        self.new_task_title_input.update(cx, |input, cx| {
+            input.clear(window, cx);
+        });
+        self.new_task_prompt_input.update(cx, |input, cx| {
+            input.clear(window, cx);
+        });
         let handle = self.composer_input.focus_handle(cx);
         window.focus(&handle, cx);
+    }
+
+    pub fn submit_new_task(&mut self, prompt_override: Option<&str>, cx: &mut Context<Self>) {
+        let prompt_owned = prompt_override
+            .map(ToString::to_string)
+            .unwrap_or_else(|| self.new_task_prompt_input.read(cx).text_snapshot());
+        let trimmed_prompt = prompt_owned.trim();
+        if trimmed_prompt.is_empty() {
+            return;
+        }
+        let title_snapshot = self.new_task_title_input.read(cx).text_snapshot();
+        let title = {
+            let trimmed = title_snapshot.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        let mode = self.new_task_mode;
+        let pattern_id = if mode == TaskMode::Analysis {
+            self.new_task_pattern_id.clone()
+        } else {
+            None
+        };
+        self.new_task_title_input
+            .update(cx, |input, cx| input.set_text("", cx));
+        self.new_task_prompt_input
+            .update(cx, |input, cx| input.set_text("", cx));
+        self.new_task_pattern_id = None;
+        if self.daemon_connected {
+            self.daemon
+                .send(ClientCommand::SubmitPrompt(SubmitPromptRequest {
+                    prompt: trimmed_prompt.to_string(),
+                    repo_id: Some(self.state.active_repo_id.clone()),
+                    project_id: None,
+                    subagent_id: None,
+                    model_id: Some(self.state.active_model_id.clone()),
+                    task_mode: Some(mode),
+                    title,
+                    pattern_id,
+                }));
+        } else if self.state.submit_task_prompt(
+            trimmed_prompt,
+            Some(mode),
+            title.as_deref(),
+            pattern_id.as_deref(),
+        ) {
+            cx.notify();
+        }
     }
 
     pub fn submit_prompt(&mut self, prompt: &str, cx: &mut Context<Self>) {
@@ -360,13 +510,17 @@ impl BusterApp {
             return;
         }
         if self.daemon_connected {
-            self.daemon.send(ClientCommand::SubmitPrompt(SubmitPromptRequest {
-                prompt: trimmed.to_string(),
-                repo_id: Some(self.state.active_repo_id.clone()),
-                project_id: self.state.active_project_id.clone(),
-                subagent_id: self.state.active_subagent_id.clone(),
-                model_id: Some(self.state.active_model_id.clone()),
-            }));
+            self.daemon
+                .send(ClientCommand::SubmitPrompt(SubmitPromptRequest {
+                    prompt: trimmed.to_string(),
+                    repo_id: Some(self.state.active_repo_id.clone()),
+                    project_id: self.state.active_project_id.clone(),
+                    subagent_id: self.state.active_subagent_id.clone(),
+                    model_id: Some(self.state.active_model_id.clone()),
+                    task_mode: None,
+                    title: None,
+                    pattern_id: None,
+                }));
         } else if self.state.submit_prompt(trimmed) {
             cx.notify();
         }
@@ -378,17 +532,12 @@ impl BusterApp {
         });
     }
 
-    pub fn select_repo(
-        &mut self,
-        repo_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn select_repo(&mut self, repo_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.active_view = ActiveView::Chat;
         self.state.select_repo(repo_id);
-        self.daemon.send(ClientCommand::SelectRepo(repo_id.to_string()));
-        let handle = self.composer_input.focus_handle(cx);
-        window.focus(&handle, cx);
+        self.daemon
+            .send(ClientCommand::SelectRepo(repo_id.to_string()));
+        self.focus_composer(window, cx);
         cx.notify();
     }
 
@@ -407,7 +556,12 @@ impl BusterApp {
         cx.notify();
     }
 
-    pub fn toggle_group_collapsed(&mut self, repo_id: &str, group_name: &str, cx: &mut Context<Self>) {
+    pub fn toggle_group_collapsed(
+        &mut self,
+        repo_id: &str,
+        group_name: &str,
+        cx: &mut Context<Self>,
+    ) {
         self.state.toggle_group_collapsed(repo_id, group_name);
         cx.notify();
     }
@@ -418,10 +572,7 @@ impl BusterApp {
             input.clear(window, cx);
         });
         let normalized = name.trim().to_string();
-        self.set_active_project_group(
-            (!normalized.is_empty()).then_some(normalized),
-            cx,
-        );
+        self.set_active_project_group((!normalized.is_empty()).then_some(normalized), cx);
     }
 
     pub fn set_active_project_group(&mut self, group: Option<String>, cx: &mut Context<Self>) {
@@ -429,7 +580,8 @@ impl BusterApp {
             return;
         };
         self.state.set_project_group(&project_id, group.clone());
-        self.daemon.send(ClientCommand::SetProjectGroup { project_id, group });
+        self.daemon
+            .send(ClientCommand::SetProjectGroup { project_id, group });
         cx.notify();
     }
 
@@ -567,7 +719,12 @@ impl BusterApp {
         }
         let general_reply = match submitted_general {
             Some(text) => text.trim().to_string(),
-            None => self.blocker_input.read(cx).text_snapshot().trim().to_string(),
+            None => self
+                .blocker_input
+                .read(cx)
+                .text_snapshot()
+                .trim()
+                .to_string(),
         };
         if !general_reply.is_empty() {
             answered_lines.push(general_reply);
@@ -640,11 +797,7 @@ impl BusterApp {
         self.show_notice("Copied to clipboard", cx);
     }
 
-    pub fn jump_to_next_blocked_project(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn jump_to_next_blocked_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let blocked: Vec<(String, String)> = self
             .state
             .projects
@@ -734,9 +887,18 @@ impl BusterApp {
 
     pub fn start_new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active_view = ActiveView::Chat;
+        self.model_menu_open = false;
+        self.new_task_pattern_id = None;
+        self.new_task_title_input.update(cx, |input, cx| {
+            input.clear(window, cx);
+        });
+        self.new_task_prompt_input.update(cx, |input, cx| {
+            input.clear(window, cx);
+            input.set_placeholder(self.new_task_mode.placeholder(), cx);
+        });
         self.state.start_new_project();
         self.daemon.send(ClientCommand::NewProject);
-        let handle = self.composer_input.focus_handle(cx);
+        let handle = self.new_task_prompt_input.focus_handle(cx);
         window.focus(&handle, cx);
         cx.notify();
     }
@@ -806,12 +968,7 @@ impl BusterApp {
         cx.notify();
     }
 
-    pub fn delete_subagent(
-        &mut self,
-        project_id: &str,
-        subagent_id: &str,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn delete_subagent(&mut self, project_id: &str, subagent_id: &str, cx: &mut Context<Self>) {
         self.state.remove_subagent(project_id, subagent_id);
         self.daemon.send(ClientCommand::DeleteSubagent {
             project_id: project_id.to_string(),
@@ -967,12 +1124,11 @@ impl BusterApp {
     }
 
     fn persist_subagent_templates(&self) {
-        self.daemon.send(ClientCommand::UpdateSettings(
-            UpdateSettingsRequest {
+        self.daemon
+            .send(ClientCommand::UpdateSettings(UpdateSettingsRequest {
                 subagent_templates: Some(self.state.subagent_templates.clone()),
                 ..Default::default()
-            },
-        ));
+            }));
     }
 
     pub fn run_subagent_review(&mut self, cx: &mut Context<Self>) {
@@ -985,17 +1141,13 @@ impl BusterApp {
     }
 
     pub fn apply_subagent_suggestion(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(suggestion) = self
-            .subagent_review
-            .as_mut()
-            .and_then(|review| {
-                if index < review.suggestions.len() {
-                    Some(review.suggestions.remove(index))
-                } else {
-                    None
-                }
-            })
-        else {
+        let Some(suggestion) = self.subagent_review.as_mut().and_then(|review| {
+            if index < review.suggestions.len() {
+                Some(review.suggestions.remove(index))
+            } else {
+                None
+            }
+        }) else {
             return;
         };
         self.apply_single_suggestion(suggestion);
@@ -1075,11 +1227,12 @@ impl BusterApp {
         if trimmed.is_empty() {
             return;
         }
-        self.daemon.send(ClientCommand::CreateTicket(CreateTicketRequest {
-            title: trimmed.to_string(),
-            description: String::new(),
-            project_id: self.state.active_project_id.clone(),
-        }));
+        self.daemon
+            .send(ClientCommand::CreateTicket(CreateTicketRequest {
+                title: trimmed.to_string(),
+                description: String::new(),
+                project_id: self.state.active_project_id.clone(),
+            }));
     }
 
     pub fn cycle_ticket_status(
@@ -1154,19 +1307,21 @@ impl BusterApp {
 
     pub fn cycle_access_level(&mut self, cx: &mut Context<Self>) {
         self.state.cycle_access_level();
-        self.daemon.send(ClientCommand::UpdateSettings(UpdateSettingsRequest {
-            access_level: Some(self.state.access_level),
-            ..Default::default()
-        }));
+        self.daemon
+            .send(ClientCommand::UpdateSettings(UpdateSettingsRequest {
+                access_level: Some(self.state.access_level),
+                ..Default::default()
+            }));
         cx.notify();
     }
 
     pub fn cycle_reasoning_effort(&mut self, cx: &mut Context<Self>) {
         self.state.cycle_reasoning_effort();
-        self.daemon.send(ClientCommand::UpdateSettings(UpdateSettingsRequest {
-            reasoning_effort: Some(self.state.reasoning_effort),
-            ..Default::default()
-        }));
+        self.daemon
+            .send(ClientCommand::UpdateSettings(UpdateSettingsRequest {
+                reasoning_effort: Some(self.state.reasoning_effort),
+                ..Default::default()
+            }));
         cx.notify();
     }
 
@@ -1197,10 +1352,11 @@ impl BusterApp {
         self.state.set_active_model(model_id);
         self.model_menu_open = false;
         self.model_menu_closed_at = None;
-        self.daemon.send(ClientCommand::UpdateSettings(UpdateSettingsRequest {
-            active_model_id: Some(model_id.to_string()),
-            ..Default::default()
-        }));
+        self.daemon
+            .send(ClientCommand::UpdateSettings(UpdateSettingsRequest {
+                active_model_id: Some(model_id.to_string()),
+                ..Default::default()
+            }));
         cx.notify();
     }
 
@@ -1240,7 +1396,12 @@ impl BusterApp {
         self.cancel_active_turn(cx);
     }
 
-    fn on_focus_composer(&mut self, _: &FocusComposer, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_focus_composer(
+        &mut self,
+        _: &FocusComposer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.active_view = ActiveView::Chat;
         self.focus_composer(window, cx);
         cx.notify();
@@ -1278,7 +1439,12 @@ impl BusterApp {
         self.open_view(ActiveView::Brain, cx);
     }
 
-    fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_toggle_sidebar(
+        &mut self,
+        _: &ToggleSidebar,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.toggle_sidebar(cx);
     }
 

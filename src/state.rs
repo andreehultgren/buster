@@ -103,6 +103,76 @@ pub enum ProjectPhase {
     Completed,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskMode {
+    FastAnswer,
+    Analysis,
+    #[default]
+    Coding,
+}
+
+impl TaskMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FastAnswer => "Fast answer",
+            Self::Analysis => "Analysis",
+            Self::Coding => "Coding",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::FastAnswer => "Fast",
+            Self::Analysis => "Analysis",
+            Self::Coding => "Coding",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::FastAnswer => "Direct answer — no scoping, worktree, or verification",
+            Self::Analysis => "Investigate & store a reusable skill/pattern for next time",
+            Self::Coding => "Full pipeline — scope, subagents, review & PR stack",
+        }
+    }
+
+    pub fn cta_label(self) -> &'static str {
+        match self {
+            Self::FastAnswer => "Get answer",
+            Self::Analysis => "Run analysis",
+            Self::Coding => "Start coding",
+        }
+    }
+
+    pub fn placeholder(self) -> &'static str {
+        match self {
+            Self::FastAnswer => "What do you want to know?",
+            Self::Analysis => "What should we analyze? (metrics, timeframe, scope...)",
+            Self::Coding => "Describe the feature, bug, or refactor to build...",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnalysisPattern {
+    pub id: String,
+    pub name: String,
+    pub trigger: String,
+    #[serde(default)]
+    pub steps: Vec<String>,
+    #[serde(default)]
+    pub queries_or_commands: Vec<String>,
+    #[serde(default)]
+    pub caveats: Vec<String>,
+    #[serde(default)]
+    pub repo_id: Option<String>,
+    #[serde(default)]
+    pub source_project_id: Option<String>,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
 impl ProjectPhase {
     pub fn label(self) -> &'static str {
         match self {
@@ -217,6 +287,10 @@ pub struct ProjectPipelineState {
     pub user_publish_approved: bool,
     #[serde(default)]
     pub published_pr_urls: Vec<String>,
+    #[serde(default)]
+    pub analysis_pattern_saved: bool,
+    #[serde(default)]
+    pub saved_pattern_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -354,6 +428,10 @@ pub struct Project {
     pub group: Option<String>,
     #[serde(default)]
     pub archived: bool,
+    #[serde(default)]
+    pub task_mode: TaskMode,
+    #[serde(default)]
+    pub pattern_id: Option<String>,
     #[serde(default = "default_existing_project_phase")]
     pub phase: ProjectPhase,
     #[serde(default)]
@@ -505,13 +583,11 @@ fn default_repo_id() -> String {
 }
 
 pub fn default_repos() -> Vec<Repo> {
-    vec![
-        Repo {
-            id: "buster".to_string(),
-            name: "Buster".to_string(),
-            path: "~/buster".to_string(),
-        },
-    ]
+    vec![Repo {
+        id: "buster".to_string(),
+        name: "Buster".to_string(),
+        path: "~/buster".to_string(),
+    }]
 }
 
 fn default_active_model_id() -> String {
@@ -603,7 +679,9 @@ impl WorkspaceState {
         {
             if let Some(group_name) = project.group.as_deref()
                 && !group_name.trim().is_empty()
-                && !groups.iter().any(|existing: &String| existing == group_name)
+                && !groups
+                    .iter()
+                    .any(|existing: &String| existing == group_name)
             {
                 groups.push(group_name.to_string());
             }
@@ -994,7 +1072,10 @@ impl WorkspaceState {
         let before = project.subagents.len();
         project.subagents.retain(|sub| {
             !(sub.kind == SubagentKind::Temporary
-                && matches!(sub.status, SubagentStatus::Completed | SubagentStatus::Failed))
+                && matches!(
+                    sub.status,
+                    SubagentStatus::Completed | SubagentStatus::Failed
+                ))
         });
         if let Some(active_sub) = self.active_subagent_id.as_deref()
             && !project.subagents.iter().any(|sub| sub.id == active_sub)
@@ -1004,6 +1085,7 @@ impl WorkspaceState {
         before.saturating_sub(project.subagents.len())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn begin_prompt_turn(
         &mut self,
         raw_prompt: &str,
@@ -1011,6 +1093,9 @@ impl WorkspaceState {
         project_override: Option<&str>,
         subagent_override: Option<&str>,
         model_override: Option<&str>,
+        task_mode: Option<TaskMode>,
+        title: Option<&str>,
+        pattern_id: Option<&str>,
     ) -> Option<(String, Option<String>, usize)> {
         let trimmed = raw_prompt.trim();
         if trimmed.is_empty() {
@@ -1056,10 +1141,7 @@ impl WorkspaceState {
                 .find(|project| project.id == project_id)
         {
             if let Some(sub_id) = target_subagent_id
-                && let Some(subagent) = project
-                    .subagents
-                    .iter_mut()
-                    .find(|sub| sub.id == sub_id)
+                && let Some(subagent) = project.subagents.iter_mut().find(|sub| sub.id == sub_id)
             {
                 subagent.status = SubagentStatus::Running;
                 subagent.messages.push(user_message);
@@ -1086,13 +1168,32 @@ impl WorkspaceState {
         let repo = self.active_repo().clone();
         let new_project_id = format!("project-{}", self.next_project_number);
         self.next_project_number += 1;
-        let name = build_project_name(trimmed);
+        let resolved_mode = task_mode.unwrap_or(TaskMode::Coding);
+        let initial_phase = match resolved_mode {
+            TaskMode::Coding => ProjectPhase::Scoping,
+            TaskMode::FastAnswer | TaskMode::Analysis => ProjectPhase::Executing,
+        };
+        let name = title
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| build_project_name(trimmed));
+        let resolved_pattern_id = if resolved_mode == TaskMode::Analysis {
+            pattern_id
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToString::to_string)
+        } else {
+            None
+        };
         self.projects.push(Project {
             id: new_project_id.clone(),
             repo_id: repo.id.clone(),
             group: None,
             archived: false,
-            phase: ProjectPhase::Scoping,
+            task_mode: resolved_mode,
+            pattern_id: resolved_pattern_id,
+            phase: initial_phase,
             spec: None,
             blocker: None,
             pipeline: ProjectPipelineState::default(),
@@ -1273,6 +1374,16 @@ impl WorkspaceState {
     }
 
     pub fn submit_prompt(&mut self, raw_prompt: &str) -> bool {
+        self.submit_task_prompt(raw_prompt, None, None, None)
+    }
+
+    pub fn submit_task_prompt(
+        &mut self,
+        raw_prompt: &str,
+        task_mode: Option<TaskMode>,
+        title: Option<&str>,
+        pattern_id: Option<&str>,
+    ) -> bool {
         let trimmed = raw_prompt.trim();
         if trimmed.is_empty() {
             return false;
@@ -1286,13 +1397,19 @@ impl WorkspaceState {
             self.model_profile.label(),
             self.reasoning_effort.label(),
         );
-        let Some((project_id, subagent_id, message_index)) =
-            self.begin_prompt_turn(trimmed, None, None, None, None)
-        else {
+        let Some((project_id, subagent_id, message_index)) = self.begin_prompt_turn(
+            trimmed, None, None, None, None, task_mode, title, pattern_id,
+        ) else {
             return false;
         };
         self.append_assistant_delta(&project_id, subagent_id.as_deref(), message_index, &reply);
-        self.finish_assistant_turn(&project_id, subagent_id.as_deref(), message_index, None, false);
+        self.finish_assistant_turn(
+            &project_id,
+            subagent_id.as_deref(),
+            message_index,
+            None,
+            false,
+        );
         true
     }
 
@@ -1343,7 +1460,10 @@ impl WorkspaceState {
             .projects
             .iter_mut()
             .find(|project| project.id == project_id)
-            && let Some(subagent) = project.subagents.iter_mut().find(|sub| sub.id == subagent_id)
+            && let Some(subagent) = project
+                .subagents
+                .iter_mut()
+                .find(|sub| sub.id == subagent_id)
         {
             subagent.template_id = template_id;
         }
@@ -1359,7 +1479,10 @@ impl WorkspaceState {
             .projects
             .iter_mut()
             .find(|project| project.id == project_id)
-            && let Some(subagent) = project.subagents.iter_mut().find(|sub| sub.id == subagent_id)
+            && let Some(subagent) = project
+                .subagents
+                .iter_mut()
+                .find(|sub| sub.id == subagent_id)
         {
             subagent.last_duration_ms = Some(duration_ms);
         }
@@ -1466,11 +1589,17 @@ mod tests {
             },
             Some("Buster Sidebar".to_string()),
         ));
-        assert_eq!(state.active_project().unwrap().phase, ProjectPhase::Executing);
+        assert_eq!(
+            state.active_project().unwrap().phase,
+            ProjectPhase::Executing
+        );
         assert_eq!(state.active_project().unwrap().name, "Buster Sidebar");
 
         assert!(state.set_project_group(&project_id, Some("UI Polish".to_string())));
-        assert_eq!(state.groups_for_repo("buster"), vec!["UI Polish".to_string()]);
+        assert_eq!(
+            state.groups_for_repo("buster"),
+            vec!["UI Polish".to_string()]
+        );
         state.toggle_group_collapsed("buster", "UI Polish");
         assert!(state.is_group_collapsed("buster", "UI Polish"));
         state.toggle_group_collapsed("buster", "UI Polish");
@@ -1536,7 +1665,7 @@ mod tests {
     fn finish_assistant_turn_appends_error_when_body_already_has_text() {
         let mut state = WorkspaceState::default();
         let (project_id, _, message_index) = state
-            .begin_prompt_turn("Build it", None, None, None, None)
+            .begin_prompt_turn("Build it", None, None, None, None, None, None, None)
             .expect("prompt turn started");
         state.append_assistant_delta(&project_id, None, message_index, "Starting work.");
         state.finish_assistant_turn(
@@ -1549,6 +1678,57 @@ mod tests {
         let message = &state.active_project().unwrap().messages[message_index];
         assert!(!message.streaming);
         assert!(message.body.contains("Starting work."));
-        assert!(message.body.contains("Harness error: Anthropic API returned 529"));
+        assert!(
+            message
+                .body
+                .contains("Harness error: Anthropic API returned 529")
+        );
+    }
+
+    #[test]
+    fn creates_tasks_with_mode_specific_initial_phases_and_metadata() {
+        let mut state = WorkspaceState::default();
+        let (fast_id, _, _) = state
+            .begin_prompt_turn(
+                "What port does busterd use?",
+                None,
+                None,
+                None,
+                None,
+                Some(TaskMode::FastAnswer),
+                Some("Daemon port"),
+                None,
+            )
+            .expect("fast task created");
+        let fast_project = state
+            .projects
+            .iter()
+            .find(|item| item.id == fast_id)
+            .unwrap();
+        assert_eq!(fast_project.task_mode, TaskMode::FastAnswer);
+        assert_eq!(fast_project.phase, ProjectPhase::Executing);
+        assert_eq!(fast_project.name, "Daemon port");
+
+        state.start_new_project();
+        let (analysis_id, _, _) = state
+            .begin_prompt_turn(
+                "Compare weekly cost per credit",
+                None,
+                None,
+                None,
+                None,
+                Some(TaskMode::Analysis),
+                None,
+                Some("pat-1"),
+            )
+            .expect("analysis task created");
+        let analysis_project = state
+            .projects
+            .iter()
+            .find(|item| item.id == analysis_id)
+            .unwrap();
+        assert_eq!(analysis_project.task_mode, TaskMode::Analysis);
+        assert_eq!(analysis_project.phase, ProjectPhase::Executing);
+        assert_eq!(analysis_project.pattern_id.as_deref(), Some("pat-1"));
     }
 }

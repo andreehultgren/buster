@@ -43,7 +43,7 @@ use crate::protocol::{
 };
 use crate::state::{
     Project, ProjectBlocker, ProjectPhase, ProjectPipelineState, ProjectSpec, SubagentKind,
-    SubagentStatus, SubagentTemplate, WorkspaceState, default_repos,
+    SubagentStatus, SubagentTemplate, TaskMode, WorkspaceState, default_repos,
 };
 use crate::tailscale::{
     CachedTailscaleWhois, TailscaleAuthorizer, TailscaleCli, WhoisLookup, normalize_allowlist,
@@ -149,9 +149,11 @@ impl DaemonRuntime {
             .iter()
             .map(ModelDefinition::summary)
             .collect();
+        let analysis_patterns = views::load_analysis_patterns(&self.data_dir);
         WorkspaceSnapshot {
             workspace,
             models,
+            analysis_patterns,
             tailscale,
             connected_clients: self.connected_clients.load(Ordering::Relaxed),
         }
@@ -266,6 +268,10 @@ pub fn build_router(runtime: Arc<DaemonRuntime>) -> Router {
         .route(
             "/api/v1/views/brain/memory/{memory_id}",
             get(handle_brain_memory),
+        )
+        .route(
+            "/api/v1/analysis-patterns/{pattern_id}",
+            axum::routing::delete(handle_delete_analysis_pattern),
         )
         .with_state(runtime)
 }
@@ -669,6 +675,9 @@ async fn handle_resolve_project_blocker(
                     project_id: Some(project_id),
                     subagent_id: None,
                     model_id: None,
+                    task_mode: None,
+                    title: None,
+                    pattern_id: None,
                 },
             )
             .await?;
@@ -709,6 +718,9 @@ async fn handle_resolve_project_blocker(
                 project_id: Some(project_id),
                 subagent_id: None,
                 model_id: None,
+                task_mode: None,
+                title: None,
+                pattern_id: None,
             },
         )
         .await?;
@@ -736,6 +748,9 @@ async fn handle_resolve_project_blocker(
             project_id: Some(project_id),
             subagent_id: None,
             model_id: None,
+            task_mode: None,
+            title: None,
+            pattern_id: None,
         },
     )
     .await?;
@@ -1249,6 +1264,9 @@ async fn start_prompt_turn(
             request.project_id.as_deref(),
             request.subagent_id.as_deref(),
             request.model_id.as_deref(),
+            request.task_mode,
+            request.title.as_deref(),
+            request.pattern_id.as_deref(),
         ) else {
             return Err((
                 StatusCode::BAD_REQUEST,
@@ -1261,6 +1279,7 @@ async fn start_prompt_turn(
                 .projects
                 .iter()
                 .find(|item| item.id == project_id)
+                .filter(|project| project.task_mode == TaskMode::Coding)
                 .map(|project| {
                     (
                         project.repo_id.clone(),
@@ -1331,8 +1350,13 @@ async fn start_prompt_turn(
         } else {
             None
         };
+        let selected_pattern = project
+            .pattern_id
+            .as_deref()
+            .and_then(|pattern_id| views::find_analysis_pattern(&runtime.data_dir, pattern_id));
         HarnessRunContext {
             project_id: project.id,
+            repo_id: project.repo_id,
             project_path: project.path,
             data_dir: runtime.data_dir.clone(),
             integrations: runtime.config.integrations.clone(),
@@ -1340,6 +1364,8 @@ async fn start_prompt_turn(
             model: model_definition,
             access_level: workspace.access_level,
             reasoning_effort: workspace.reasoning_effort,
+            task_mode: project.task_mode,
+            selected_pattern,
             project_spec: project.spec,
             role_prompt,
             subagent_host,
@@ -1528,6 +1554,7 @@ impl DaemonSubagentHost {
             let model_definition = self.runtime.find_model(&model_id);
             let run_context = HarnessRunContext {
                 project_id: project.id,
+                repo_id: project.repo_id,
                 project_path: project.path,
                 data_dir: self.runtime.data_dir.clone(),
                 integrations: self.runtime.config.integrations.clone(),
@@ -1535,6 +1562,8 @@ impl DaemonSubagentHost {
                 model: model_definition,
                 access_level: workspace.access_level,
                 reasoning_effort: workspace.reasoning_effort,
+                task_mode: project.task_mode,
+                selected_pattern: None,
                 project_spec: project.spec,
                 role_prompt: Some(subagent.role_prompt),
                 subagent_host: None,
@@ -2166,6 +2195,28 @@ impl SubagentHost for DaemonSubagentHost {
             workspace.subagent_templates.clone()
         })
     }
+
+    fn mark_analysis_pattern_saved(
+        &self,
+        pattern_id: String,
+        pattern_name: String,
+    ) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            {
+                let mut workspace = self.runtime.workspace.write().await;
+                if let Some(project) = workspace
+                    .projects
+                    .iter_mut()
+                    .find(|item| item.id == self.project_id)
+                {
+                    project.pattern_id = Some(pattern_id);
+                    project.pipeline.analysis_pattern_saved = true;
+                    project.pipeline.saved_pattern_name = Some(pattern_name);
+                }
+            }
+            let _ = self.runtime.persist_and_broadcast().await;
+        })
+    }
 }
 
 async fn handle_github_view(
@@ -2233,6 +2284,18 @@ async fn handle_delete_ticket(
         &runtime.data_dir,
         &ticket_id,
     )))
+}
+
+async fn handle_delete_analysis_pattern(
+    State(runtime): State<Arc<DaemonRuntime>>,
+    connect_info: ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(pattern_id): Path<String>,
+) -> Result<Json<WorkspaceSnapshot>, Response> {
+    let _peer = authorize(&runtime, connect_info, &headers)?;
+    let _ = views::delete_analysis_pattern(&runtime.data_dir, &pattern_id);
+    let snapshot = runtime.broadcast_snapshot().await;
+    Ok(Json(snapshot))
 }
 
 async fn handle_brain_view(
@@ -2360,6 +2423,8 @@ fn load_workspace_state(path: &PathBuf) -> WorkspaceState {
                 repo_id,
                 group: None,
                 archived: false,
+                task_mode: TaskMode::Coding,
+                pattern_id: None,
                 phase: ProjectPhase::Executing,
                 spec: None,
                 blocker: None,

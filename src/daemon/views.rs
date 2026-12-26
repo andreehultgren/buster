@@ -12,6 +12,7 @@ use crate::protocol::{
     BrainEntry, BrainNoteResponse, BrainPriority, BrainViewData, CreateTicketRequest, GithubPr,
     GithubViewData, TicketItem, TicketStatus, TicketsViewData, UpdateTicketRequest,
 };
+use crate::state::AnalysisPattern;
 
 const CODEX_MCP_KEYCHAIN_SERVICE: &str = "Codex MCP Credentials";
 static TICKETS_FILE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -160,9 +161,10 @@ pub fn delete_local_ticket(data_dir: &Path, ticket_id: &str) -> TicketsViewData 
 pub fn find_local_ticket(data_dir: &Path, id_or_identifier: &str) -> Option<TicketItem> {
     let _guard = lock_tickets_store();
     let needle = id_or_identifier.trim();
-    read_tickets_store(data_dir).tickets.into_iter().find(|ticket| {
-        ticket.id == needle || ticket.identifier.eq_ignore_ascii_case(needle)
-    })
+    read_tickets_store(data_dir)
+        .tickets
+        .into_iter()
+        .find(|ticket| ticket.id == needle || ticket.identifier.eq_ignore_ascii_case(needle))
 }
 
 pub fn open_project_tickets(data_dir: &Path, project_id: &str) -> Vec<TicketItem> {
@@ -197,6 +199,123 @@ fn write_tickets_store(data_dir: &Path, store: &LocalTicketsStore) -> Result<(),
         .map_err(|error| format!("failed serializing tickets: {error}"))?;
     fs::write(tickets_file_path(data_dir), serialized)
         .map_err(|error| format!("failed writing tickets: {error}"))
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct AnalysisPatternsStore {
+    patterns: Vec<AnalysisPattern>,
+}
+
+static PATTERNS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn lock_patterns_store() -> std::sync::MutexGuard<'static, ()> {
+    PATTERNS_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn patterns_file_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("analysis-patterns.json")
+}
+
+fn read_patterns_store(data_dir: &Path) -> AnalysisPatternsStore {
+    let path = patterns_file_path(data_dir);
+    let Ok(raw) = fs::read_to_string(path) else {
+        return AnalysisPatternsStore::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn write_patterns_store(data_dir: &Path, store: &AnalysisPatternsStore) -> Result<(), String> {
+    let serialized = serde_json::to_string_pretty(store)
+        .map_err(|error| format!("failed serializing analysis patterns: {error}"))?;
+    fs::write(patterns_file_path(data_dir), serialized)
+        .map_err(|error| format!("failed writing analysis patterns: {error}"))
+}
+
+pub fn load_analysis_patterns(data_dir: &Path) -> Vec<AnalysisPattern> {
+    let _guard = lock_patterns_store();
+    read_patterns_store(data_dir).patterns
+}
+
+pub fn find_analysis_pattern(data_dir: &Path, id_or_name: &str) -> Option<AnalysisPattern> {
+    let _guard = lock_patterns_store();
+    let needle = id_or_name.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    read_patterns_store(data_dir)
+        .patterns
+        .into_iter()
+        .find(|pattern| pattern.id == needle || pattern.name.eq_ignore_ascii_case(needle))
+}
+
+pub fn search_analysis_patterns(data_dir: &Path, query: Option<&str>) -> Vec<AnalysisPattern> {
+    let _guard = lock_patterns_store();
+    let all = read_patterns_store(data_dir).patterns;
+    let Some(raw_query) = query.map(str::trim).filter(|value| !value.is_empty()) else {
+        return all;
+    };
+    let tokens: Vec<String> = raw_query
+        .to_lowercase()
+        .split_whitespace()
+        .map(ToString::to_string)
+        .collect();
+    all.into_iter()
+        .filter(|pattern| {
+            let haystack = format!(
+                "{} {} {} {}",
+                pattern.name,
+                pattern.trigger,
+                pattern.steps.join(" "),
+                pattern.queries_or_commands.join(" ")
+            )
+            .to_lowercase();
+            tokens.iter().any(|token| haystack.contains(token))
+        })
+        .collect()
+}
+
+pub fn save_analysis_pattern(
+    data_dir: &Path,
+    mut pattern: AnalysisPattern,
+) -> Result<AnalysisPattern, String> {
+    let _guard = lock_patterns_store();
+    pattern.name = pattern.name.trim().to_string();
+    pattern.trigger = pattern.trigger.trim().to_string();
+    if pattern.name.is_empty() {
+        return Err("Analysis pattern `name` cannot be empty.".to_string());
+    }
+    if pattern.trigger.is_empty() {
+        return Err("Analysis pattern `trigger` cannot be empty.".to_string());
+    }
+    pattern.updated_at = current_date_stamp();
+    let mut store = read_patterns_store(data_dir);
+    if let Some(existing_idx) = store
+        .patterns
+        .iter()
+        .position(|item| item.id == pattern.id || item.name.eq_ignore_ascii_case(&pattern.name))
+    {
+        let existing_id = store.patterns[existing_idx].id.clone();
+        if pattern.id.trim().is_empty() {
+            pattern.id = existing_id;
+        }
+        store.patterns.remove(existing_idx);
+    } else if pattern.id.trim().is_empty() {
+        pattern.id = format!("pat-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    }
+    store.patterns.insert(0, pattern.clone());
+    write_patterns_store(data_dir, &store)?;
+    Ok(pattern)
+}
+
+pub fn delete_analysis_pattern(data_dir: &Path, pattern_id: &str) -> Vec<AnalysisPattern> {
+    let _guard = lock_patterns_store();
+    let mut store = read_patterns_store(data_dir);
+    store.patterns.retain(|item| item.id != pattern_id);
+    let _ = write_patterns_store(data_dir, &store);
+    store.patterns
 }
 
 fn current_date_stamp() -> String {
@@ -467,7 +586,10 @@ async fn load_and_ensure_brain_credentials(
         .clone()
         .ok_or_else(|| "Brain MCP Keychain entry is missing client_id".to_string())?;
 
-    let metadata_url = format!("{}/.well-known/oauth-authorization-server", issuer.trim_end_matches('/'));
+    let metadata_url = format!(
+        "{}/.well-known/oauth-authorization-server",
+        issuer.trim_end_matches('/')
+    );
     let meta_response = http
         .get(metadata_url)
         .send()
@@ -589,10 +711,7 @@ fn parse_mcp_rpc_payload(raw_body: &str) -> Result<Value, String> {
 }
 
 fn parse_memories_list(structured: &Value) -> (usize, Vec<BrainEntry>) {
-    let total = structured
-        .get("total")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as usize;
+    let total = structured.get("total").and_then(Value::as_u64).unwrap_or(0) as usize;
     let items = structured
         .get("items")
         .and_then(Value::as_array)
@@ -633,9 +752,7 @@ fn parse_memories_list(structured: &Value) -> (usize, Vec<BrainEntry>) {
                 .unwrap_or("")
                 .to_string(),
             updated_at: short_iso_date(
-                item.get("updated_at")
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
+                item.get("updated_at").and_then(Value::as_str).unwrap_or(""),
             ),
         })
         .collect();
@@ -673,9 +790,7 @@ fn parse_priorities_list(structured: &Value) -> Vec<BrainPriority> {
                 .unwrap_or("active")
                 .to_string(),
             updated_at: short_iso_date(
-                item.get("updated_at")
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
+                item.get("updated_at").and_then(Value::as_str).unwrap_or(""),
             ),
         })
         .collect()
@@ -768,7 +883,10 @@ pub async fn call_brain_mcp_raw(
     let credentials = load_and_ensure_brain_credentials(&http, integrations).await?;
     let response = http
         .post(&credentials.url)
-        .header("authorization", format!("Bearer {}", credentials.access_token))
+        .header(
+            "authorization",
+            format!("Bearer {}", credentials.access_token),
+        )
         .header("accept", "application/json, text/event-stream")
         .json(&json!({
             "jsonrpc": "2.0",
@@ -799,7 +917,10 @@ pub async fn call_brain_mcp_raw(
     if let Some(structured) = rpc_json.pointer("/result/structuredContent") {
         return Ok(structured.clone());
     }
-    if let Some(text) = rpc_json.pointer("/result/content/0/text").and_then(Value::as_str) {
+    if let Some(text) = rpc_json
+        .pointer("/result/content/0/text")
+        .and_then(Value::as_str)
+    {
         return Ok(json!({ "text": text }));
     }
     Ok(rpc_json.get("result").cloned().unwrap_or(Value::Null))
@@ -844,9 +965,7 @@ pub fn resolve_local_ticket_id(data_dir: &Path, id_or_identifier: &str) -> Optio
     store
         .tickets
         .iter()
-        .find(|ticket| {
-            ticket.id == needle || ticket.identifier.eq_ignore_ascii_case(needle)
-        })
+        .find(|ticket| ticket.id == needle || ticket.identifier.eq_ignore_ascii_case(needle))
         .map(|ticket| ticket.id.clone())
 }
 
@@ -898,5 +1017,56 @@ mod tests {
         assert_eq!(total, 2);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].title, "Cost Notes");
+    }
+
+    #[test]
+    fn analysis_patterns_save_upsert_search_and_delete() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("buster-patterns-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let saved = save_analysis_pattern(
+            &temp_dir,
+            AnalysisPattern {
+                id: String::new(),
+                name: "Weekly Cost Per Credit".to_string(),
+                trigger: "When checking weekly LLM cost per credit trend".to_string(),
+                steps: vec!["Query ClickHouse llm_cost_total".to_string()],
+                queries_or_commands: vec!["bq query --use_legacy_sql=false ...".to_string()],
+                caveats: vec!["Exclude internal test orgs".to_string()],
+                repo_id: Some("buster".to_string()),
+                source_project_id: Some("project-1".to_string()),
+                updated_at: String::new(),
+            },
+        )
+        .unwrap();
+        assert!(saved.id.starts_with("pat-"));
+        assert_eq!(load_analysis_patterns(&temp_dir).len(), 1);
+
+        let updated = save_analysis_pattern(
+            &temp_dir,
+            AnalysisPattern {
+                id: String::new(),
+                name: "weekly cost per credit".to_string(),
+                trigger: "Updated trigger".to_string(),
+                steps: vec!["Step 1".to_string(), "Step 2".to_string()],
+                queries_or_commands: Vec::new(),
+                caveats: Vec::new(),
+                repo_id: Some("buster".to_string()),
+                source_project_id: Some("project-2".to_string()),
+                updated_at: String::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.id, saved.id);
+        assert_eq!(load_analysis_patterns(&temp_dir).len(), 1);
+
+        let hits = search_analysis_patterns(&temp_dir, Some("credit"));
+        assert_eq!(hits.len(), 1);
+        assert!(search_analysis_patterns(&temp_dir, Some("unrelated")).is_empty());
+
+        let remaining = delete_analysis_pattern(&temp_dir, &saved.id);
+        assert!(remaining.is_empty());
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

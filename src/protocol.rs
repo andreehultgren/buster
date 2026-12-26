@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::state::{
-    AccessLevel, ModelProfile, ProjectPhase, ReasoningEffort, SubagentKind, SubagentTemplate,
-    WorkspaceState,
+    AccessLevel, AnalysisPattern, ModelProfile, ProjectPhase, ReasoningEffort, SubagentKind,
+    SubagentTemplate, TaskMode, WorkspaceState,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +63,8 @@ pub struct AuthenticatedPeer {
 pub struct WorkspaceSnapshot {
     pub workspace: WorkspaceState,
     pub models: Vec<ModelSummary>,
+    #[serde(default)]
+    pub analysis_patterns: Vec<AnalysisPattern>,
     pub tailscale: TailscaleStatus,
     pub connected_clients: usize,
 }
@@ -83,6 +85,12 @@ pub struct SubmitPromptRequest {
     pub project_id: Option<String>,
     pub subagent_id: Option<String>,
     pub model_id: Option<String>,
+    #[serde(default)]
+    pub task_mode: Option<TaskMode>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub pattern_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

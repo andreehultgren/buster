@@ -16,7 +16,7 @@ use crate::daemon::tools::{
 };
 use crate::daemon::views;
 use crate::state::{
-    ChatMessage, MessageRole, ProjectBlocker, ProjectPhase, ProjectSpec, ReasoningEffort,
+    ChatMessage, MessageRole, ProjectBlocker, ProjectPhase, ProjectSpec, ReasoningEffort, TaskMode,
 };
 
 const ANTHROPIC_OAUTH_BETA: &str = "oauth-2025-04-20";
@@ -3309,6 +3309,11 @@ async fn resolve_round_prompt_and_tools(
             )
         };
     let effective_spec = live_spec.as_ref().or(fallback_spec);
+    let saved_patterns = if tool_context.task_mode == TaskMode::Analysis {
+        views::load_analysis_patterns(&tool_context.data_dir)
+    } else {
+        Vec::new()
+    };
     let system_prompt = build_system_prompt(
         &tool_context.cwd,
         tool_context.access_level,
@@ -3318,8 +3323,16 @@ async fn resolve_round_prompt_and_tools(
         tool_context.role_prompt.as_deref(),
         &subagent_templates,
         repo_rules_summary.as_deref(),
+        tool_context.task_mode,
+        tool_context.selected_pattern.as_ref(),
+        &saved_patterns,
     );
-    let specs = tool_specs(tool_context.access_level, allow_subagents, phase);
+    let specs = tool_specs(
+        tool_context.access_level,
+        allow_subagents,
+        phase,
+        tool_context.task_mode,
+    );
     (phase, effective_spec.cloned(), system_prompt, specs)
 }
 
@@ -3379,9 +3392,26 @@ async fn enforce_orchestrator_exit_gate(
     assistant_plain_text: &str,
     plain_text_nudges: &mut usize,
 ) -> PlainTextExitAction {
+    if tool_context.task_mode == TaskMode::FastAnswer {
+        return PlainTextExitAction::AllowExit;
+    }
     let Some(host) = tool_context.subagent_host.as_ref() else {
         return PlainTextExitAction::AllowExit;
     };
+    if tool_context.task_mode == TaskMode::Analysis {
+        let pipeline = host.project_pipeline().await;
+        if !pipeline.analysis_pattern_saved
+            && tool_context.selected_pattern.is_none()
+            && *plain_text_nudges < 1
+        {
+            *plain_text_nudges += 1;
+            return PlainTextExitAction::ContinueWithPrompt(
+                "Harness gate: Before finishing this analysis, call `analysis_pattern_save` once to store the reusable methodology (name, trigger, ordered steps, exact queries/commands, and caveats) so future runs can reuse it in one click, then present your final summary."
+                    .to_string(),
+            );
+        }
+        return PlainTextExitAction::AllowExit;
+    }
     if phase == ProjectPhase::Scoping {
         if *plain_text_nudges < MAX_PLAIN_TEXT_NUDGES {
             *plain_text_nudges += 1;
@@ -4450,8 +4480,11 @@ mod tests {
             cwd: temp_dir.clone(),
             data_dir: temp_dir.clone(),
             active_project_id: "project-test".to_string(),
+            active_repo_id: "buster".to_string(),
             integrations: crate::config::IntegrationsConfig::default(),
             access_level: crate::state::AccessLevel::FullAccess,
+            task_mode: TaskMode::Coding,
+            selected_pattern: None,
             role_prompt: None,
             subagent_host: Some(host.clone()),
         };
@@ -4536,6 +4569,67 @@ mod tests {
         assert!(raised[0].reason.contains("Need Xcode installed"));
         assert_eq!(raised[0].ticket_id.as_deref(), Some("BUS-1"));
 
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn fast_answer_skips_exit_gates_and_analysis_nudges_once_for_pattern_save() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("buster-mode-gate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let host = std::sync::Arc::new(RecordingBlockerHost {
+            raised: tokio::sync::Mutex::new(Vec::new()),
+        });
+        let fast_ctx = ToolContext {
+            cwd: temp_dir.clone(),
+            data_dir: temp_dir.clone(),
+            active_project_id: "project-fast".to_string(),
+            active_repo_id: "buster".to_string(),
+            integrations: crate::config::IntegrationsConfig::default(),
+            access_level: crate::state::AccessLevel::FullAccess,
+            task_mode: TaskMode::FastAnswer,
+            selected_pattern: None,
+            role_prompt: None,
+            subagent_host: Some(host.clone()),
+        };
+        let mut nudges = 0;
+        assert!(matches!(
+            enforce_orchestrator_exit_gate(
+                ProjectPhase::Executing,
+                &fast_ctx,
+                "Port 7842",
+                &mut nudges
+            )
+            .await,
+            PlainTextExitAction::AllowExit
+        ));
+        assert_eq!(nudges, 0);
+
+        let analysis_ctx = ToolContext {
+            task_mode: TaskMode::Analysis,
+            ..fast_ctx
+        };
+        assert!(matches!(
+            enforce_orchestrator_exit_gate(
+                ProjectPhase::Executing,
+                &analysis_ctx,
+                "Analysis complete",
+                &mut nudges
+            )
+            .await,
+            PlainTextExitAction::ContinueWithPrompt(_)
+        ));
+        assert_eq!(nudges, 1);
+        assert!(matches!(
+            enforce_orchestrator_exit_gate(
+                ProjectPhase::Executing,
+                &analysis_ctx,
+                "Analysis complete",
+                &mut nudges
+            )
+            .await,
+            PlainTextExitAction::AllowExit
+        ));
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 

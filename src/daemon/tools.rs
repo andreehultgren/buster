@@ -16,8 +16,8 @@ use crate::daemon::safeguards::{self, PrStackSliceSpec};
 use crate::daemon::views;
 use crate::protocol::{CreateTicketRequest, TicketStatus, UpdateTicketRequest};
 use crate::state::{
-    AccessLevel, BlockerQuestion, HarnessSafeguards, ProjectBlocker, ProjectPhase,
-    ProjectPipelineState, ProjectSpec, SubagentKind, SubagentTemplate,
+    AccessLevel, AnalysisPattern, BlockerQuestion, HarnessSafeguards, ProjectBlocker, ProjectPhase,
+    ProjectPipelineState, ProjectSpec, SubagentKind, SubagentTemplate, TaskMode,
 };
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -61,7 +61,8 @@ pub trait SubagentHost: Send + Sync {
 
     fn start_review(&self, summary: String) -> BoxFuture<'_, Result<String, String>>;
 
-    fn run_cross_model_review(&self, diff_context: String) -> BoxFuture<'_, Result<String, String>>;
+    fn run_cross_model_review(&self, diff_context: String)
+    -> BoxFuture<'_, Result<String, String>>;
 
     fn prepare_pr_stack(
         &self,
@@ -75,6 +76,14 @@ pub trait SubagentHost: Send + Sync {
     fn raise_blocker(&self, blocker: ProjectBlocker) -> BoxFuture<'_, Result<String, String>>;
 
     fn subagent_templates(&self) -> BoxFuture<'_, Vec<SubagentTemplate>>;
+
+    fn mark_analysis_pattern_saved(
+        &self,
+        _pattern_id: String,
+        _pattern_name: String,
+    ) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
 }
 
 pub const DEFAULT_MAX_LINES: usize = 2000;
@@ -94,8 +103,11 @@ pub struct ToolContext {
     pub cwd: PathBuf,
     pub data_dir: PathBuf,
     pub active_project_id: String,
+    pub active_repo_id: String,
     pub integrations: IntegrationsConfig,
     pub access_level: AccessLevel,
+    pub task_mode: TaskMode,
+    pub selected_pattern: Option<AnalysisPattern>,
     pub role_prompt: Option<String>,
     pub subagent_host: Option<Arc<dyn SubagentHost>>,
 }
@@ -122,6 +134,7 @@ pub fn tool_specs(
     access_level: AccessLevel,
     allow_subagents: bool,
     phase: ProjectPhase,
+    task_mode: TaskMode,
 ) -> Vec<ToolSpec> {
     let mut specs = vec![
         ToolSpec {
@@ -244,6 +257,35 @@ pub fn tool_specs(
         },
     ];
 
+    if task_mode == TaskMode::FastAnswer {
+        if access_level != AccessLevel::ReadOnly {
+            specs.push(bash_tool_spec());
+        }
+        return specs;
+    }
+
+    if task_mode == TaskMode::Analysis {
+        specs.push(analysis_patterns_list_tool_spec());
+        specs.push(analysis_pattern_save_tool_spec());
+        if access_level != AccessLevel::ReadOnly {
+            specs.push(bash_tool_spec());
+            specs.push(brain_remember_tool_spec());
+        }
+        if allow_subagents {
+            specs.push(ToolSpec {
+                name: "subagent_list",
+                snippet: "List this task's subagents",
+                description: "List all subagents belonging to the active analysis task.",
+                parameters: json!({ "type": "object", "properties": {} }),
+            });
+            if access_level != AccessLevel::ReadOnly {
+                specs.push(subagent_spawn_tool_spec());
+            }
+            specs.push(project_raise_blocker_tool_spec());
+        }
+        return specs;
+    }
+
     if allow_subagents {
         specs.push(ToolSpec {
             name: "subagent_list",
@@ -331,25 +373,7 @@ pub fn tool_specs(
 
     if !allow_subagents {
         specs.extend([
-            ToolSpec {
-                name: "bash",
-                snippet: "Execute bash commands (ls, rg, find, etc.)",
-                description: "Execute a bash command in the current working directory. Returns stdout and stderr (tail-truncated to 2000 lines or 50KB). Optionally provide a timeout in seconds.",
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "command": {
-                            "type": "string",
-                            "description": "Shell command to execute"
-                        },
-                        "timeout": {
-                            "type": "integer",
-                            "description": "Timeout in seconds (optional)"
-                        }
-                    },
-                    "required": ["command"]
-                }),
-            },
+            bash_tool_spec(),
             ToolSpec {
                 name: "edit",
                 snippet: "Make precise file edits with exact text replacement, including multiple disjoint edits in one call",
@@ -406,34 +430,7 @@ pub fn tool_specs(
     }
 
     specs.extend([
-        ToolSpec {
-            name: "brain_remember",
-            snippet: "Save a durable memory to the Brain MCP",
-            description: "Store a new durable fact, preference, or project note in the configured Brain MCP.",
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "title": {
-                        "type": "string",
-                        "description": "Short memory title"
-                    },
-                    "content": {
-                        "type": "string",
-                        "description": "Memory content"
-                    },
-                    "tags": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Tags such as user, feedback, project, reference"
-                    },
-                    "source": {
-                        "type": "string",
-                        "description": "Where this memory came from"
-                    }
-                },
-                "required": ["content"]
-            }),
-        },
+        brain_remember_tool_spec(),
         ToolSpec {
             name: "tickets_create",
             snippet: "Create a local Buster ticket",
@@ -716,6 +713,152 @@ pub fn tool_specs(
     specs
 }
 
+fn bash_tool_spec() -> ToolSpec {
+    ToolSpec {
+        name: "bash",
+        snippet: "Execute bash commands (ls, rg, find, etc.)",
+        description: "Execute a bash command in the current working directory. Returns stdout and stderr (tail-truncated to 2000 lines or 50KB). Optionally provide a timeout in seconds.",
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "command": {
+                    "type": "string",
+                    "description": "Shell command to execute"
+                },
+                "timeout": {
+                    "type": "integer",
+                    "description": "Timeout in seconds (optional)"
+                }
+            },
+            "required": ["command"]
+        }),
+    }
+}
+
+fn brain_remember_tool_spec() -> ToolSpec {
+    ToolSpec {
+        name: "brain_remember",
+        snippet: "Save a durable memory to the Brain MCP",
+        description: "Store a new durable fact, preference, or project note in the configured Brain MCP.",
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "title": {
+                    "type": "string",
+                    "description": "Short memory title"
+                },
+                "content": {
+                    "type": "string",
+                    "description": "Memory content"
+                },
+                "tags": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Tags such as user, feedback, project, reference"
+                },
+                "source": {
+                    "type": "string",
+                    "description": "Where this memory came from"
+                }
+            },
+            "required": ["content"]
+        }),
+    }
+}
+
+fn subagent_spawn_tool_spec() -> ToolSpec {
+    ToolSpec {
+        name: "subagent_spawn",
+        snippet: "Spawn a focused subagent to run parallel read-only analysis or investigation",
+        description: "Create and immediately run a subagent in the same workspace.",
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Short subagent name"
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": ["temporary", "permanent"],
+                    "description": "Use temporary for one-off queries or permanent for ongoing specialists"
+                },
+                "template": {
+                    "type": "string",
+                    "description": "Optional template id from <available_subagents>"
+                },
+                "role_prompt": {
+                    "type": "string",
+                    "description": "Optional specialist instructions"
+                },
+                "task": {
+                    "type": "string",
+                    "description": "Focused task for the subagent to run"
+                }
+            },
+            "required": ["name", "kind", "task"]
+        }),
+    }
+}
+
+fn analysis_patterns_list_tool_spec() -> ToolSpec {
+    ToolSpec {
+        name: "analysis_patterns_list",
+        snippet: "Search saved reusable analysis patterns/skills in Buster",
+        description: "List or search saved analysis patterns stored in ~/.buster/analysis-patterns.json so you can reuse existing methodology, queries, and caveats instead of starting from scratch.",
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Optional keyword query to filter patterns"
+                }
+            }
+        }),
+    }
+}
+
+fn analysis_pattern_save_tool_spec() -> ToolSpec {
+    ToolSpec {
+        name: "analysis_pattern_save",
+        snippet: "Save or update a reusable analysis pattern/skill for future runs",
+        description: "Persist a repeatable analysis skill/pattern in ~/.buster/analysis-patterns.json (upserts by name or id) so future analysis tasks can reuse the exact steps, queries/commands, and caveats in one click.",
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string",
+                    "description": "Optional existing pattern id to update"
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Concise reusable pattern name (e.g. 'Weekly LLM Cost Per Credit')"
+                },
+                "trigger": {
+                    "type": "string",
+                    "description": "When to reuse this pattern (1 short sentence)"
+                },
+                "steps": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Ordered repeatable analysis steps"
+                },
+                "queries_or_commands": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Reusable SQL queries, CLI commands, or file paths"
+                },
+                "caveats": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Data gotchas, sanity checks, or known pitfalls"
+                }
+            },
+            "required": ["name", "trigger", "steps"]
+        }),
+    }
+}
+
 fn project_raise_blocker_tool_spec() -> ToolSpec {
     ToolSpec {
         name: "project_raise_blocker",
@@ -780,13 +923,60 @@ pub fn build_system_prompt(
     role_prompt: Option<&str>,
     subagent_templates: &[SubagentTemplate],
     repo_rules_summary: Option<&str>,
+    task_mode: TaskMode,
+    selected_pattern: Option<&AnalysisPattern>,
+    saved_patterns: &[AnalysisPattern],
 ) -> String {
-    let specs = tool_specs(access_level, allow_subagents, phase);
+    let specs = tool_specs(access_level, allow_subagents, phase, task_mode);
     let tools_list = specs
         .iter()
         .map(|spec| format!("- {}: {}", spec.name, spec.snippet))
         .collect::<Vec<_>>()
         .join("\n");
+
+    if task_mode == TaskMode::FastAnswer {
+        let mut sections = vec![
+            "You are in FAST ANSWER mode inside Buster. Give the direct, accurate answer as quickly as possible with minimal tool calls. Do not create tickets, do not edit files, do not run verification suites, and do not scope a project.".to_string(),
+            format!("<tools>\n{tools_list}\n</tools>"),
+            "<rules>\n- Answer the user's literal question directly and concisely.\n- Use `read`, `bash` (read-only lookups), or `brain_recall` only when needed to verify a fact.\n- Never edit files or run destructive/write commands.\n</rules>".to_string(),
+        ];
+        if let Some(role) = role_prompt.filter(|text| !text.trim().is_empty()) {
+            sections.push(format!("<role>\n{}\n</role>", role.trim()));
+        }
+        sections.push(format!("<cwd>\n{}\n</cwd>", cwd.display()));
+        return sections.join("\n\n");
+    }
+
+    if task_mode == TaskMode::Analysis {
+        let mut sections = vec![
+            "You are in ANALYSIS mode inside Buster. Produce a rigorous, evidence-backed analysis (never edit repository code), reuse saved analysis patterns when available, and save the repeatable methodology as a reusable pattern when done.".to_string(),
+            format!("<tools>\n{tools_list}\n</tools>"),
+            "<rules>\n- Stay strictly analytical: inspect files and run read-only queries/commands; never modify repo code.\n- Check `analysis_patterns_list` and `brain_recall` first so you reuse existing definitions, queries, and caveats.\n- Present exact time windows, metric grains, tables, and concrete numbers.\n- Before finishing, call `analysis_pattern_save` to store or refine the reusable analysis skill/pattern (trigger, steps, exact queries/commands, and caveats) so future runs can reuse it in one click.\n</rules>".to_string(),
+        ];
+        if let Some(pattern) = selected_pattern {
+            let serialized = serde_json::to_string_pretty(pattern).unwrap_or_default();
+            sections.push(format!(
+                "<selected_analysis_pattern>\nThe user explicitly selected this saved pattern to reuse. Follow its steps, queries/commands, and caveats, and update it via `analysis_pattern_save` if you improve it:\n{serialized}\n</selected_analysis_pattern>"
+            ));
+        } else if !saved_patterns.is_empty() {
+            let summary = saved_patterns
+                .iter()
+                .take(12)
+                .map(|pattern| {
+                    format!("- {} (`{}`): {}", pattern.name, pattern.id, pattern.trigger)
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            sections.push(format!(
+                "<available_analysis_patterns>\n{summary}\n</available_analysis_patterns>"
+            ));
+        }
+        if let Some(role) = role_prompt.filter(|text| !text.trim().is_empty()) {
+            sections.push(format!("<role>\n{}\n</role>", role.trim()));
+        }
+        sections.push(format!("<cwd>\n{}\n</cwd>", cwd.display()));
+        return sections.join("\n\n");
+    }
 
     let mut rules = Vec::new();
     let can_mutate = access_level != AccessLevel::ReadOnly && phase != ProjectPhase::Scoping;
@@ -896,10 +1086,7 @@ pub fn build_system_prompt(
     }
 
     if let Some(project_spec) = spec {
-        sections.push(format!(
-            "<goal>\n{}\n</goal>",
-            project_spec.goal
-        ));
+        sections.push(format!("<goal>\n{}\n</goal>", project_spec.goal));
     }
     if let Some(rules_summary) = repo_rules_summary
         && !rules_summary.trim().is_empty()
@@ -932,7 +1119,10 @@ pub fn build_system_prompt(
     }
 
     if let Some(custom_role) = role_prompt.filter(|text| !text.trim().is_empty()) {
-        sections.push(format!("<subagent_role>\n{}\n</subagent_role>", custom_role.trim()));
+        sections.push(format!(
+            "<subagent_role>\n{}\n</subagent_role>",
+            custom_role.trim()
+        ));
     }
 
     let context_files = load_project_context_files(cwd);
@@ -940,7 +1130,9 @@ pub fn build_system_prompt(
         let rendered_context = context_files
             .into_iter()
             .map(|(path, content)| {
-                format!("<project_instructions path=\"{path}\">\n{content}\n</project_instructions>")
+                format!(
+                    "<project_instructions path=\"{path}\">\n{content}\n</project_instructions>"
+                )
             })
             .collect::<Vec<_>>()
             .join("\n\n");
@@ -982,6 +1174,16 @@ pub fn summarize_tool_call(name: &str, args: &Value) -> String {
             .and_then(Value::as_str)
             .map(|text| truncate_chars(text, 80))
             .unwrap_or_default(),
+        "analysis_patterns_list" => args
+            .get("query")
+            .and_then(Value::as_str)
+            .map(|query| truncate_chars(query, 60))
+            .unwrap_or_else(|| "all patterns".to_string()),
+        "analysis_pattern_save" => args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|name| format!("save pattern: {}", truncate_chars(name, 60)))
+            .unwrap_or_else(|| "save analysis pattern".to_string()),
         "tickets_list" => args
             .get("status")
             .and_then(Value::as_str)
@@ -1010,8 +1212,14 @@ pub fn summarize_tool_call(name: &str, args: &Value) -> String {
             }
         }
         "subagent_spawn" => {
-            let name = args.get("name").and_then(Value::as_str).unwrap_or("subagent");
-            let kind = args.get("kind").and_then(Value::as_str).unwrap_or("temporary");
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("subagent");
+            let kind = args
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("temporary");
             format!("{name} ({kind})")
         }
         "subagent_assign_ticket" => {
@@ -1059,6 +1267,7 @@ pub async fn execute_tool(
             | "brain_recall"
             | "brain_get_memory"
             | "brain_priorities"
+            | "analysis_patterns_list"
             | "tickets_list"
             | "github_prs"
             | "github_pr_view"
@@ -1066,10 +1275,22 @@ pub async fn execute_tool(
             | "project_finalize_scope"
             | "project_raise_blocker"
     );
-    if phase == ProjectPhase::Scoping && !read_only_allowed {
+    if context.task_mode == TaskMode::Coding && phase == ProjectPhase::Scoping && !read_only_allowed
+    {
         return ToolExecutionResult {
             output: format!(
                 "Tool `{name}` is locked during Scoping. Finish drilling requirements/safeguards and call `project_finalize_scope` first."
+            ),
+            is_error: true,
+        };
+    }
+    if matches!(context.task_mode, TaskMode::FastAnswer | TaskMode::Analysis)
+        && matches!(name, "edit" | "write")
+    {
+        return ToolExecutionResult {
+            output: format!(
+                "Tool `{name}` is disabled in {} mode (read-only on repository code).",
+                context.task_mode.label()
             ),
             is_error: true,
         };
@@ -1080,7 +1301,10 @@ pub async fn execute_tool(
             is_error: true,
         };
     }
-    if context.subagent_host.is_some() && matches!(name, "bash" | "edit" | "write") {
+    if context.task_mode == TaskMode::Coding
+        && context.subagent_host.is_some()
+        && matches!(name, "bash" | "edit" | "write")
+    {
         return ToolExecutionResult {
             output: format!(
                 "Main project agent is an orchestrator and cannot call `{name}` directly. Delegate this work to a subagent via `subagent_assign_ticket` or `subagent_spawn`."
@@ -1122,6 +1346,8 @@ pub async fn execute_tool(
             result
         }
         "brain_remember" => execute_brain_remember(args, &context.integrations).await,
+        "analysis_patterns_list" => execute_analysis_patterns_list(args, &context.data_dir),
+        "analysis_pattern_save" => execute_analysis_pattern_save(args, context).await,
         "tickets_list" => execute_tickets_list(args, &context.data_dir),
         "tickets_create" => {
             execute_tickets_create(args, &context.data_dir, &context.active_project_id)
@@ -1152,7 +1378,8 @@ pub async fn execute_tool(
 async fn execute_finalize_scope(args: &Value, context: &ToolContext) -> ToolExecutionResult {
     let Some(host) = context.subagent_host.as_ref() else {
         return ToolExecutionResult {
-            output: "project_finalize_scope is only available on the main project agent.".to_string(),
+            output: "project_finalize_scope is only available on the main project agent."
+                .to_string(),
             is_error: true,
         };
     };
@@ -1260,7 +1487,8 @@ async fn execute_finalize_scope(args: &Value, context: &ToolContext) -> ToolExec
 async fn execute_project_start_review(args: &Value, context: &ToolContext) -> ToolExecutionResult {
     let Some(host) = context.subagent_host.as_ref() else {
         return ToolExecutionResult {
-            output: "project_start_review is only available on the project orchestrator.".to_string(),
+            output: "project_start_review is only available on the project orchestrator."
+                .to_string(),
             is_error: true,
         };
     };
@@ -1819,10 +2047,7 @@ async fn execute_subagent_assign_ticket(
         .map(ToString::to_string)
         .or_else(|| template.as_ref().and_then(|item| item.model_id.clone()));
 
-    let mut task_sections = vec![format!(
-        "Ticket: {} — {}",
-        ticket.identifier, ticket.title
-    )];
+    let mut task_sections = vec![format!("Ticket: {} — {}", ticket.identifier, ticket.title)];
     if !ticket.description.trim().is_empty() {
         task_sections.push(format!("Description:\n{}", ticket.description.trim()));
     }
@@ -1981,8 +2206,12 @@ async fn execute_brain_recall(
     };
     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(8);
     format_json_tool_result(
-        views::call_brain_mcp_raw(integrations, "recall", json!({ "query": query, "limit": limit }))
-            .await,
+        views::call_brain_mcp_raw(
+            integrations,
+            "recall",
+            json!({ "query": query, "limit": limit }),
+        )
+        .await,
     )
 }
 
@@ -2175,7 +2404,10 @@ async fn execute_tickets_update(
             is_error: true,
         };
     }
-    let updated = result.tickets.iter().find(|ticket| ticket.id == resolved_id);
+    let updated = result
+        .tickets
+        .iter()
+        .find(|ticket| ticket.id == resolved_id);
     ToolExecutionResult {
         output: serde_json::to_string_pretty(&updated).unwrap_or_else(|_| "Updated".to_string()),
         is_error: false,
@@ -2275,6 +2507,82 @@ fn format_json_tool_result(result: Result<Value, String>) -> ToolExecutionResult
                 } else {
                     truncated
                 },
+                is_error: false,
+            }
+        }
+        Err(error) => ToolExecutionResult {
+            output: error,
+            is_error: true,
+        },
+    }
+}
+
+fn execute_analysis_patterns_list(args: &Value, data_dir: &Path) -> ToolExecutionResult {
+    let query = args.get("query").and_then(Value::as_str);
+    let patterns = views::search_analysis_patterns(data_dir, query);
+    if patterns.is_empty() {
+        return ToolExecutionResult {
+            output: "No saved analysis patterns matched.".to_string(),
+            is_error: false,
+        };
+    }
+    let serialized = serde_json::to_string_pretty(&patterns).unwrap_or_else(|_| "[]".to_string());
+    ToolExecutionResult {
+        output: serialized,
+        is_error: false,
+    }
+}
+
+async fn execute_analysis_pattern_save(args: &Value, context: &ToolContext) -> ToolExecutionResult {
+    let string_list = |key: &str| -> Vec<String> {
+        args.get(key)
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let pattern = AnalysisPattern {
+        id: args
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        name: args
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        trigger: args
+            .get("trigger")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        steps: string_list("steps"),
+        queries_or_commands: string_list("queries_or_commands"),
+        caveats: string_list("caveats"),
+        repo_id: Some(context.active_repo_id.clone()),
+        source_project_id: Some(context.active_project_id.clone()),
+        updated_at: String::new(),
+    };
+    match views::save_analysis_pattern(&context.data_dir, pattern) {
+        Ok(saved) => {
+            if let Some(host) = context.subagent_host.as_ref() {
+                host.mark_analysis_pattern_saved(saved.id.clone(), saved.name.clone())
+                    .await;
+            }
+            ToolExecutionResult {
+                output: format!(
+                    "Saved reusable analysis pattern `{}` ({}). Future Analysis tasks can pick it in one click.",
+                    saved.name, saved.id
+                ),
                 is_error: false,
             }
         }
@@ -2554,23 +2862,24 @@ async fn execute_bash(args: &Value, cwd: &Path) -> ToolExecutionResult {
         }
     };
 
-    let output = match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
-        .await
-    {
-        Ok(Ok(output)) => output,
-        Ok(Err(error)) => {
-            return ToolExecutionResult {
-                output: format!("Shell execution failed: {error}"),
-                is_error: true,
-            };
-        }
-        Err(_) => {
-            return ToolExecutionResult {
-                output: format!("Command timed out after {timeout_secs}s"),
-                is_error: true,
-            };
-        }
-    };
+    let output =
+        match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
+            .await
+        {
+            Ok(Ok(output)) => output,
+            Ok(Err(error)) => {
+                return ToolExecutionResult {
+                    output: format!("Shell execution failed: {error}"),
+                    is_error: true,
+                };
+            }
+            Err(_) => {
+                return ToolExecutionResult {
+                    output: format!("Command timed out after {timeout_secs}s"),
+                    is_error: true,
+                };
+            }
+        };
 
     let mut combined = String::new();
     if !output.stdout.is_empty() {
@@ -2722,8 +3031,11 @@ mod tests {
             cwd: temp_dir.clone(),
             data_dir: temp_dir.clone(),
             active_project_id: "buster".to_string(),
+            active_repo_id: "buster".to_string(),
             integrations: IntegrationsConfig::default(),
             access_level: AccessLevel::FullAccess,
+            task_mode: TaskMode::Coding,
+            selected_pattern: None,
             role_prompt: None,
             subagent_host: None,
         };
@@ -2860,6 +3172,9 @@ mod tests {
             None,
             &crate::state::default_subagent_templates(),
             None,
+            TaskMode::Coding,
+            None,
+            &[],
         );
         assert!(full_prompt.contains("- read:"));
         assert!(!full_prompt.contains("- bash:"));
@@ -2881,6 +3196,9 @@ mod tests {
             None,
             &[],
             None,
+            TaskMode::Coding,
+            None,
+            &[],
         );
         assert!(worker_prompt.contains("- bash:"));
         assert!(worker_prompt.contains("- edit:"));
@@ -2897,6 +3215,9 @@ mod tests {
             None,
             &[],
             None,
+            TaskMode::Coding,
+            None,
+            &[],
         );
         assert!(scoping_prompt.contains("- project_finalize_scope:"));
         assert!(scoping_prompt.contains("- project_raise_blocker:"));
@@ -2912,12 +3233,51 @@ mod tests {
             Some("Focus on security"),
             &[],
             None,
+            TaskMode::Coding,
+            None,
+            &[],
         );
         assert!(readonly_prompt.contains("- read:"));
         assert!(!readonly_prompt.contains("- bash:"));
         assert!(!readonly_prompt.contains("- subagent_spawn:"));
         assert!(readonly_prompt.contains("Focus on security"));
         assert!(readonly_prompt.contains("read-only mode"));
+
+        let fast_prompt = build_system_prompt(
+            &temp_dir,
+            AccessLevel::FullAccess,
+            true,
+            ProjectPhase::Executing,
+            None,
+            None,
+            &[],
+            None,
+            TaskMode::FastAnswer,
+            None,
+            &[],
+        );
+        assert!(fast_prompt.contains("FAST ANSWER mode"));
+        assert!(fast_prompt.contains("- bash:"));
+        assert!(!fast_prompt.contains("- edit:"));
+        assert!(!fast_prompt.contains("- project_finalize_scope:"));
+
+        let analysis_prompt = build_system_prompt(
+            &temp_dir,
+            AccessLevel::FullAccess,
+            true,
+            ProjectPhase::Executing,
+            None,
+            None,
+            &[],
+            None,
+            TaskMode::Analysis,
+            None,
+            &[],
+        );
+        assert!(analysis_prompt.contains("ANALYSIS mode"));
+        assert!(analysis_prompt.contains("- analysis_pattern_save:"));
+        assert!(analysis_prompt.contains("- analysis_patterns_list:"));
+        assert!(!analysis_prompt.contains("- edit:"));
     }
 
     struct MockOrchestratorHost {
@@ -3023,7 +3383,10 @@ mod tests {
             Box::pin(async { Ok("published".to_string()) })
         }
 
-        fn mark_project_completed(&self, _summary: String) -> BoxFuture<'_, Result<String, String>> {
+        fn mark_project_completed(
+            &self,
+            _summary: String,
+        ) -> BoxFuture<'_, Result<String, String>> {
             Box::pin(async { Ok("completed".to_string()) })
         }
 
@@ -3041,10 +3404,8 @@ mod tests {
 
     #[tokio::test]
     async fn orchestrator_blocks_direct_code_tools_and_assigns_tickets_to_subagents() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "buster-orchestrator-test-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let temp_dir =
+            std::env::temp_dir().join(format!("buster-orchestrator-test-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&temp_dir).unwrap();
         let mock_host = Arc::new(MockOrchestratorHost {
             pipeline: tokio::sync::Mutex::new(ProjectPipelineState::default()),
@@ -3053,8 +3414,11 @@ mod tests {
             cwd: temp_dir.clone(),
             data_dir: temp_dir.clone(),
             active_project_id: "project-1".to_string(),
+            active_repo_id: "buster".to_string(),
             integrations: IntegrationsConfig::default(),
             access_level: AccessLevel::FullAccess,
+            task_mode: TaskMode::Coding,
+            selected_pattern: None,
             role_prompt: None,
             subagent_host: Some(mock_host.clone()),
         };
@@ -3188,7 +3552,11 @@ mod tests {
         )
         .await;
         assert!(second_blocker_without_fresh_brain.is_error);
-        assert!(second_blocker_without_fresh_brain.output.contains("brain_recall"));
+        assert!(
+            second_blocker_without_fresh_brain
+                .output
+                .contains("brain_recall")
+        );
 
         mock_host.mark_brain_recalled().await;
 

@@ -163,8 +163,7 @@ impl DaemonClient {
                             project_id,
                             request,
                         } => {
-                            if let Ok(snapshot) =
-                                client.create_subagent(&project_id, request).await
+                            if let Ok(snapshot) = client.create_subagent(&project_id, request).await
                             {
                                 let _ = update_tx.send(DaemonUpdate::Snapshot(Box::new(snapshot)));
                             }
@@ -275,16 +274,24 @@ impl DaemonClient {
                                 let _ = tx_clone.send(DaemonUpdate::Tickets(data));
                             });
                         }
+                        ClientCommand::DeleteAnalysisPattern(pattern_id) => {
+                            if let Ok(snapshot) = client.delete_analysis_pattern(&pattern_id).await
+                            {
+                                let _ = update_tx.send(DaemonUpdate::Snapshot(Box::new(snapshot)));
+                            }
+                        }
                         ClientCommand::LoadBrain => {
                             let client_clone = client.clone();
                             let tx_clone = update_tx.clone();
                             tokio::spawn(async move {
-                                let data = client_clone.fetch_brain_view().await.unwrap_or_else(
-                                    |error| BrainViewData {
-                                        error: Some(error.to_string()),
-                                        ..Default::default()
-                                    },
-                                );
+                                let data =
+                                    client_clone
+                                        .fetch_brain_view()
+                                        .await
+                                        .unwrap_or_else(|error| BrainViewData {
+                                            error: Some(error.to_string()),
+                                            ..Default::default()
+                                        });
                                 let _ = tx_clone.send(DaemonUpdate::Brain(data));
                             });
                         }
@@ -292,13 +299,14 @@ impl DaemonClient {
                             let client_clone = client.clone();
                             let tx_clone = update_tx.clone();
                             tokio::spawn(async move {
-                                let review = client_clone
-                                    .review_subagents()
-                                    .await
-                                    .unwrap_or_else(|error| SubagentReviewData {
-                                        error: Some(error.to_string()),
-                                        ..Default::default()
-                                    });
+                                let review =
+                                    client_clone
+                                        .review_subagents()
+                                        .await
+                                        .unwrap_or_else(|error| SubagentReviewData {
+                                            error: Some(error.to_string()),
+                                            ..Default::default()
+                                        });
                                 let _ = tx_clone.send(DaemonUpdate::SubagentReview(review));
                             });
                         }
@@ -571,7 +579,10 @@ impl DaemonClient {
         Ok(response.json().await?)
     }
 
-    pub async fn submit_prompt(&self, request: SubmitPromptRequest) -> Result<SubmitPromptResponse> {
+    pub async fn submit_prompt(
+        &self,
+        request: SubmitPromptRequest,
+    ) -> Result<SubmitPromptResponse> {
         let response = self
             .http
             .post(format!("{}/api/v1/prompts", self.base_url))
@@ -583,7 +594,10 @@ impl DaemonClient {
         Ok(response.json().await?)
     }
 
-    pub async fn update_settings(&self, request: UpdateSettingsRequest) -> Result<WorkspaceSnapshot> {
+    pub async fn update_settings(
+        &self,
+        request: UpdateSettingsRequest,
+    ) -> Result<WorkspaceSnapshot> {
         let response = self
             .http
             .patch(format!("{}/api/v1/settings", self.base_url))
@@ -598,7 +612,10 @@ impl DaemonClient {
     pub async fn review_subagents(&self) -> Result<SubagentReviewData> {
         let response = self
             .http
-            .post(format!("{}/api/v1/settings/subagents/review", self.base_url))
+            .post(format!(
+                "{}/api/v1/settings/subagents/review",
+                self.base_url
+            ))
             .header("x-buster-local-token", &self.local_token)
             .send()
             .await?
@@ -647,7 +664,10 @@ impl DaemonClient {
     ) -> Result<TicketsViewData> {
         let response = self
             .http
-            .patch(format!("{}/api/v1/views/tickets/{ticket_id}", self.base_url))
+            .patch(format!(
+                "{}/api/v1/views/tickets/{ticket_id}",
+                self.base_url
+            ))
             .header("x-buster-local-token", &self.local_token)
             .json(&request)
             .send()
@@ -659,7 +679,24 @@ impl DaemonClient {
     pub async fn delete_ticket(&self, ticket_id: &str) -> Result<TicketsViewData> {
         let response = self
             .http
-            .delete(format!("{}/api/v1/views/tickets/{ticket_id}", self.base_url))
+            .delete(format!(
+                "{}/api/v1/views/tickets/{ticket_id}",
+                self.base_url
+            ))
+            .header("x-buster-local-token", &self.local_token)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(response.json().await?)
+    }
+
+    pub async fn delete_analysis_pattern(&self, pattern_id: &str) -> Result<WorkspaceSnapshot> {
+        let response = self
+            .http
+            .delete(format!(
+                "{}/api/v1/analysis-patterns/{pattern_id}",
+                self.base_url
+            ))
             .header("x-buster-local-token", &self.local_token)
             .send()
             .await?
@@ -681,7 +718,10 @@ impl DaemonClient {
     pub async fn fetch_brain_memory(&self, memory_id: &str) -> Result<BrainNoteResponse> {
         let response = self
             .http
-            .get(format!("{}/api/v1/views/brain/memory/{memory_id}", self.base_url))
+            .get(format!(
+                "{}/api/v1/views/brain/memory/{memory_id}",
+                self.base_url
+            ))
             .header("x-buster-local-token", &self.local_token)
             .send()
             .await?
@@ -689,10 +729,7 @@ impl DaemonClient {
         Ok(response.json().await?)
     }
 
-    async fn stream_events(
-        &self,
-        update_tx: &mpsc::UnboundedSender<DaemonUpdate>,
-    ) -> Result<()> {
+    async fn stream_events(&self, update_tx: &mpsc::UnboundedSender<DaemonUpdate>) -> Result<()> {
         let mut request = self.ws_url.as_str().into_client_request()?;
         if let Ok(header_value) = HeaderValue::from_str(&self.local_token) {
             request
@@ -763,6 +800,7 @@ pub enum ClientCommand {
         request: UpdateTicketRequest,
     },
     DeleteTicket(String),
+    DeleteAnalysisPattern(String),
     LoadBrain,
     ReviewSubagents,
     LoadBrainMemory(String),
@@ -823,4 +861,3 @@ fn spawn_sibling_daemon() -> Result<()> {
         .spawn()?;
     Ok(())
 }
-

@@ -1,6 +1,9 @@
-use gpui::{Context, Entity, FontWeight, SharedString, div, prelude::*, px, rgb, rgba, svg};
+use gpui::{
+    Anchor, Context, Entity, FontWeight, SharedString, anchored, deferred, div, point, prelude::*,
+    px, rgb, rgba, svg,
+};
 
-use crate::components::composer::render_composer;
+use crate::components::composer::{render_composer, render_model_menu};
 use crate::components::markdown::render_markdown;
 use crate::components::text_input::TextInput;
 use crate::components::views::render_active_section;
@@ -8,8 +11,8 @@ use crate::components::{ActiveView, BusterApp};
 use crate::theme::Theme;
 use buster::protocol::TailscaleStatus;
 use buster::state::{
-    ChatMessage, MessageRole, ProjectBlocker, ProjectPhase, ProjectSpec, SubagentKind,
-    SubagentStatus, ToolActivity,
+    AccessLevel, ChatMessage, MessageRole, ProjectBlocker, ProjectPhase, ProjectSpec, SubagentKind,
+    SubagentStatus, TaskMode, ToolActivity,
 };
 
 pub fn render_workspace(app: &BusterApp, cx: &mut Context<BusterApp>) -> impl IntoElement {
@@ -19,7 +22,6 @@ pub fn render_workspace(app: &BusterApp, cx: &mut Context<BusterApp>) -> impl In
     let daemon_connected = app.daemon_connected;
     let model_menu_open = app.model_menu_open;
     let input = &app.composer_input;
-    let project_name = state.active_project_name();
     let project_path = state.active_project_path();
     let sidebar_open = state.sidebar_open;
     let right_panel_open = state.right_panel_open;
@@ -43,12 +45,23 @@ pub fn render_workspace(app: &BusterApp, cx: &mut Context<BusterApp>) -> impl In
                 .messages
                 .last()
                 .is_some_and(|message| message.streaming);
+            let pattern_label = project.pipeline.saved_pattern_name.clone().or_else(|| {
+                project.pattern_id.as_deref().and_then(|pattern_id| {
+                    app.analysis_patterns
+                        .iter()
+                        .find(|item| item.id == pattern_id)
+                        .map(|item| item.name.clone())
+                })
+            });
             (
                 project.id.clone(),
+                project.task_mode,
                 project.phase,
                 project.spec.as_ref().map(|spec| spec.goal.clone()),
                 project.blocker.clone(),
                 orchestrator_working,
+                pattern_label,
+                project.pipeline.analysis_pattern_saved,
                 project
                     .subagents
                     .iter()
@@ -373,10 +386,13 @@ pub fn render_workspace(app: &BusterApp, cx: &mut Context<BusterApp>) -> impl In
                             |column,
                              (
                                 project_id,
+                                task_mode,
                                 phase,
                                 maybe_goal,
                                 active_blocker,
                                 orchestrator_working,
+                                pattern_label,
+                                pattern_saved,
                                 subagents,
                             )| {
                                 let running_subagents: Vec<String> = subagents
@@ -427,6 +443,20 @@ pub fn render_workspace(app: &BusterApp, cx: &mut Context<BusterApp>) -> impl In
                                         ProjectPhase::Executing,
                                     ),
                                 };
+                                let mode_subtitle = match task_mode {
+                                    TaskMode::FastAnswer => {
+                                        "Direct answer · no scoping or verification".to_string()
+                                    }
+                                    TaskMode::Analysis => match (&pattern_label, pattern_saved) {
+                                        (Some(name), true) => format!("Pattern saved: {name}"),
+                                        (Some(name), false) => format!("Reusing pattern: {name}"),
+                                        (None, _) => {
+                                            "Read-only analysis · saves reusable pattern when done"
+                                                .to_string()
+                                        }
+                                    },
+                                    TaskMode::Coding => subtitle,
+                                };
                                 let toggle_project_id = project_id.clone();
                                 let header_dot_color =
                                     if !running_subagents.is_empty() || orchestrator_working {
@@ -476,12 +506,65 @@ pub fn render_workspace(app: &BusterApp, cx: &mut Context<BusterApp>) -> impl In
                                                         .flex_row()
                                                         .items_center()
                                                         .gap(px(8.0))
-                                                        .child(
+                                                        .child(if task_mode == TaskMode::Coding {
                                                             render_phase_stepper(
                                                                 phase,
                                                                 header_dot_color,
-                                                            ),
-                                                        )
+                                                            )
+                                                            .into_any_element()
+                                                        } else {
+                                                            let (pill_bg, pill_border, pill_color) =
+                                                                match task_mode {
+                                                                    TaskMode::FastAnswer => (
+                                                                        rgba(0x5fa87624),
+                                                                        rgba(0x5fa87666),
+                                                                        rgb(0x7cc892),
+                                                                    ),
+                                                                    TaskMode::Analysis => (
+                                                                        rgba(0x88c0d024),
+                                                                        rgba(0x88c0d066),
+                                                                        rgb(0x88c0d0),
+                                                                    ),
+                                                                    TaskMode::Coding => (
+                                                                        rgba(0xffffff10),
+                                                                        rgba(0xffffff22),
+                                                                        rgb(0x9a9a9a),
+                                                                    ),
+                                                                };
+                                                            div()
+                                                                .flex_none()
+                                                                .px(px(8.0))
+                                                                .py(px(2.0))
+                                                                .rounded(px(6.0))
+                                                                .bg(pill_bg)
+                                                                .border_1()
+                                                                .border_color(pill_border)
+                                                                .flex()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap(px(5.0))
+                                                                .child(
+                                                                    div()
+                                                                        .size(px(5.5))
+                                                                        .rounded_full()
+                                                                        .bg(if orchestrator_working
+                                                                        {
+                                                                            Theme::accent_caution()
+                                                                        } else {
+                                                                            pill_color.into()
+                                                                        }),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(11.0))
+                                                                        .font_weight(
+                                                                            FontWeight::SEMIBOLD,
+                                                                        )
+                                                                        .text_color(pill_color)
+                                                                        .child(task_mode.label()),
+                                                                )
+                                                                .into_any_element()
+                                                        })
                                                         .when_some(live_status_pill, |row, pill| {
                                                             row.child(
                                                                 div()
@@ -511,10 +594,11 @@ pub fn render_workspace(app: &BusterApp, cx: &mut Context<BusterApp>) -> impl In
                                                                 .truncate()
                                                                 .text_size(px(12.0))
                                                                 .text_color(Theme::text_muted())
-                                                                .child(subtitle),
+                                                                .child(mode_subtitle),
                                                         ),
                                                 )
-                                                .child(
+                                                .when(task_mode == TaskMode::Coding, |row| {
+                                                    row.child(
                                                     div()
                                                         .id("project-phase-toggle-btn")
                                                         .flex_none()
@@ -540,7 +624,8 @@ pub fn render_workspace(app: &BusterApp, cx: &mut Context<BusterApp>) -> impl In
                                                         .text_size(px(11.5))
                                                         .text_color(Theme::text_secondary())
                                                         .child(toggle_label),
-                                                ),
+                                                    )
+                                                }),
                                         )
                                         .when_some(active_blocker, |banner, blocker| {
                                             let reopen_blocker_id = blocker.id.clone();
@@ -743,7 +828,7 @@ pub fn render_workspace(app: &BusterApp, cx: &mut Context<BusterApp>) -> impl In
                         )
                         .child(match app.active_view {
                             ActiveView::Chat => match active_messages {
-                                None => render_empty_state(project_name).into_any_element(),
+                                None => render_task_creator(app, cx).into_any_element(),
                                 Some(messages) => {
                                     render_message_thread(app, messages, cx).into_any_element()
                                 }
@@ -756,7 +841,9 @@ pub fn render_workspace(app: &BusterApp, cx: &mut Context<BusterApp>) -> impl In
                             }
                         }),
                 )
-                .when(app.active_view == ActiveView::Chat, |column| {
+                .when(
+                    app.active_view == ActiveView::Chat && state.active_project_id.is_some(),
+                    |column| {
                     column.child(
                     div()
                         .w_full()
@@ -773,7 +860,8 @@ pub fn render_workspace(app: &BusterApp, cx: &mut Context<BusterApp>) -> impl In
                             cx,
                         )),
                     )
-                })
+                },
+                )
                 .when_some(active_blocker_modal, |column, (modal_project_id, blocker)| {
                     column.child(render_blocker_modal(
                         modal_project_id,
@@ -795,57 +883,574 @@ pub fn render_workspace(app: &BusterApp, cx: &mut Context<BusterApp>) -> impl In
         })
 }
 
-fn render_empty_state(project_name: String) -> impl IntoElement {
+fn render_task_creator(app: &BusterApp, cx: &mut Context<BusterApp>) -> impl IntoElement {
+    let selected_mode = app.new_task_mode;
+    let repos = app.state.repos.clone();
+    let active_repo_id = app.state.active_repo_id.clone();
+    let patterns = app.analysis_patterns.clone();
+    let selected_pattern_id = app.new_task_pattern_id.clone();
+    let selected_pattern_trigger = selected_pattern_id.as_deref().and_then(|pattern_id| {
+        patterns
+            .iter()
+            .find(|item| item.id == pattern_id)
+            .map(|item| item.trigger.clone())
+    });
+    let models = app.models.clone();
+    let active_model_id = app.state.active_model_id.clone();
+    let model_label = models
+        .iter()
+        .find(|model| model.id == active_model_id)
+        .map(|model| model.name.clone())
+        .unwrap_or_else(|| app.state.model_profile.label().to_string());
+    let effort_label = app.state.reasoning_effort.label();
+    let access_label = app.state.access_level.label();
+    let access_color = match app.state.access_level {
+        AccessLevel::FullAccess => Theme::accent_access(),
+        AccessLevel::AskBeforeEdits => Theme::accent_caution(),
+        AccessLevel::ReadOnly => Theme::accent_readonly(),
+    };
+    let model_menu_open = app.model_menu_open;
+    let mode_options = [
+        (
+            TaskMode::FastAnswer,
+            "Fast answer",
+            "Quick direct answer, no checks or worktree",
+            rgb(0x5fa876),
+            rgba(0x5fa87618),
+            rgba(0x5fa87688),
+        ),
+        (
+            TaskMode::Analysis,
+            "Analysis",
+            "Investigate & save a reusable skill/pattern",
+            rgb(0x88c0d0),
+            rgba(0x88c0d018),
+            rgba(0x88c0d088),
+        ),
+        (
+            TaskMode::Coding,
+            "Coding",
+            "Scope, subagents, Dragonfly review & PR",
+            rgb(0x6fa8dc),
+            rgba(0x6fa8dc18),
+            rgba(0x6fa8dc88),
+        ),
+    ];
+
     div()
+        .id("task-creator-scroll")
         .size_full()
+        .overflow_y_scroll()
+        .px(px(28.0))
+        .py(px(32.0))
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
-        .pb(px(36.0))
-        .gap(px(16.0))
         .child(
             div()
-                .size(px(44.0))
-                .rounded_full()
-                .border_2()
-                .border_color(Theme::logo_stroke()),
-        )
-        .child(
-            div()
+                .w_full()
+                .max_w(px(680.0))
                 .flex()
-                .flex_row()
-                .items_center()
-                .text_size(px(28.0))
-                .line_height(px(34.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(Theme::text_primary())
+                .flex_col()
+                .gap(px(18.0))
                 .child(
                     div()
-                        .border_b_1()
-                        .border_color(gpui::transparent_black())
-                        .child("What should we build in "),
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .size(px(24.0))
+                                        .rounded_full()
+                                        .border_2()
+                                        .border_color(Theme::logo_stroke()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(20.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Theme::text_primary())
+                                        .child("New Task"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .children(repos.into_iter().map(|repo| {
+                                    let is_selected = repo.id == active_repo_id;
+                                    let click_repo_id = repo.id.clone();
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "task-creator-repo-{}",
+                                            repo.id
+                                        )))
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .rounded(px(7.0))
+                                        .border_1()
+                                        .border_color(if is_selected {
+                                            Theme::composer_card_border()
+                                        } else {
+                                            Theme::divider()
+                                        })
+                                        .bg(if is_selected {
+                                            Theme::sidebar_item_active()
+                                        } else {
+                                            Theme::composer_card_bg()
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(Theme::sidebar_item_hover()))
+                                        .on_click(cx.listener(move |app, _event, window, cx| {
+                                            app.select_repo(&click_repo_id, window, cx);
+                                        }))
+                                        .text_size(px(12.0))
+                                        .font_weight(if is_selected {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if is_selected {
+                                            Theme::text_primary()
+                                        } else {
+                                            Theme::text_muted()
+                                        })
+                                        .child(repo.name)
+                                })),
+                        ),
+                )
+                .child(div().w_full().flex().flex_row().gap(px(10.0)).children(
+                    mode_options.into_iter().map(
+                        |(mode, title, subtitle, dot_color, active_bg, active_border)| {
+                            let is_selected = selected_mode == mode;
+                            div()
+                                .id(SharedString::from(format!(
+                                    "task-mode-card-{}",
+                                    mode.short_label().to_lowercase()
+                                )))
+                                .flex_1()
+                                .min_w_0()
+                                .px(px(14.0))
+                                .py(px(12.0))
+                                .rounded(px(12.0))
+                                .border_1()
+                                .border_color(if is_selected {
+                                    active_border.into()
+                                } else {
+                                    Theme::divider()
+                                })
+                                .bg(if is_selected {
+                                    active_bg.into()
+                                } else {
+                                    Theme::composer_card_bg()
+                                })
+                                .cursor_pointer()
+                                .hover(|style| {
+                                    if is_selected {
+                                        style
+                                    } else {
+                                        style.bg(Theme::sidebar_item_hover())
+                                    }
+                                })
+                                .on_click(cx.listener(move |app, _event, window, cx| {
+                                    app.set_new_task_mode(mode, window, cx);
+                                }))
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(7.0))
+                                        .child(div().size(px(7.0)).rounded_full().bg(dot_color))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if is_selected {
+                                                    Theme::text_primary()
+                                                } else {
+                                                    Theme::text_secondary()
+                                                })
+                                                .child(title),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .line_height(px(16.0))
+                                        .text_color(Theme::text_muted())
+                                        .child(subtitle),
+                                )
+                        },
+                    ),
+                ))
+                .when(selected_mode == TaskMode::Analysis, |container| {
+                    container.child(
+                        div()
+                            .w_full()
+                            .px(px(14.0))
+                            .py(px(11.0))
+                            .rounded(px(12.0))
+                            .bg(Theme::composer_card_bg())
+                            .border_1()
+                            .border_color(Theme::divider())
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(Theme::text_secondary())
+                                            .child("Reusable pattern"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(Theme::text_subtle())
+                                            .child(if patterns.is_empty() {
+                                                "Saved automatically when analysis finishes"
+                                            } else {
+                                                "Pick a saved skill or start a new one"
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("analysis-pattern-new")
+                                            .px(px(9.0))
+                                            .py(px(4.0))
+                                            .rounded(px(7.0))
+                                            .border_1()
+                                            .border_color(if selected_pattern_id.is_none() {
+                                                rgba(0x88c0d088).into()
+                                            } else {
+                                                Theme::divider()
+                                            })
+                                            .bg(if selected_pattern_id.is_none() {
+                                                rgba(0x88c0d022).into()
+                                            } else {
+                                                Theme::workspace_bg()
+                                            })
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(Theme::sidebar_item_hover()))
+                                            .on_click(cx.listener(|app, _event, _window, cx| {
+                                                app.select_new_task_pattern(None, cx);
+                                            }))
+                                            .text_size(px(11.5))
+                                            .text_color(if selected_pattern_id.is_none() {
+                                                Theme::text_primary()
+                                            } else {
+                                                Theme::text_muted()
+                                            })
+                                            .child("New pattern"),
+                                    )
+                                    .children(patterns.into_iter().map(|pattern| {
+                                        let is_selected = selected_pattern_id.as_deref()
+                                            == Some(pattern.id.as_str());
+                                        let select_id = pattern.id.clone();
+                                        let delete_id = pattern.id.clone();
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "analysis-pattern-chip-{}",
+                                                pattern.id
+                                            )))
+                                            .pl(px(9.0))
+                                            .pr(px(5.0))
+                                            .py(px(4.0))
+                                            .rounded(px(7.0))
+                                            .border_1()
+                                            .border_color(if is_selected {
+                                                rgba(0x88c0d088).into()
+                                            } else {
+                                                Theme::divider()
+                                            })
+                                            .bg(if is_selected {
+                                                rgba(0x88c0d022).into()
+                                            } else {
+                                                Theme::workspace_bg()
+                                            })
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(Theme::sidebar_item_hover()))
+                                            .on_click(cx.listener(
+                                                move |app, _event, _window, cx| {
+                                                    app.select_new_task_pattern(
+                                                        Some(select_id.clone()),
+                                                        cx,
+                                                    );
+                                                },
+                                            ))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(if is_selected {
+                                                        Theme::text_primary()
+                                                    } else {
+                                                        Theme::text_secondary()
+                                                    })
+                                                    .child(pattern.name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "delete-pattern-{}",
+                                                        pattern.id
+                                                    )))
+                                                    .px(px(4.0))
+                                                    .rounded(px(4.0))
+                                                    .cursor_pointer()
+                                                    .hover(|style| style.bg(rgba(0xd45b5b33)))
+                                                    .on_click(cx.listener(
+                                                        move |app, _event, _window, cx| {
+                                                            cx.stop_propagation();
+                                                            app.delete_analysis_pattern(
+                                                                &delete_id, cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .text_size(px(11.0))
+                                                    .text_color(Theme::text_subtle())
+                                                    .child("×"),
+                                            )
+                                    })),
+                            )
+                            .when_some(selected_pattern_trigger, |box_div, trigger| {
+                                box_div.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(0x88c0d0))
+                                        .child(format!("Skill: {trigger}")),
+                                )
+                            }),
+                    )
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .rounded(px(14.0))
+                        .bg(Theme::composer_card_bg())
+                        .border_1()
+                        .border_color(Theme::composer_card_border())
+                        .shadow(Theme::composer_shadow())
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .w_full()
+                                .px(px(14.0))
+                                .py(px(9.0))
+                                .border_b_1()
+                                .border_color(Theme::divider())
+                                .child(app.new_task_title_input.clone()),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_h(px(88.0))
+                                .px(px(14.0))
+                                .py(px(12.0))
+                                .child(app.new_task_prompt_input.clone()),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .px(px(12.0))
+                                .py(px(9.0))
+                                .border_t_1()
+                                .border_color(Theme::divider())
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .when(selected_mode == TaskMode::Coding, |row| {
+                                            row.child(
+                                                div()
+                                                    .id("task-creator-access-btn")
+                                                    .px(px(7.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(6.0))
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .cursor_pointer()
+                                                    .hover(|style| {
+                                                        style.bg(Theme::composer_control_hover())
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        |app, _event, _window, cx| {
+                                                            app.cycle_access_level(cx);
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .size(px(6.0))
+                                                            .rounded_full()
+                                                            .bg(access_color),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.0))
+                                                            .text_color(access_color)
+                                                            .child(access_label),
+                                                    ),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .relative()
+                                                .child(
+                                                    div()
+                                                        .id("task-creator-model-btn")
+                                                        .px(px(8.0))
+                                                        .py(px(4.0))
+                                                        .rounded(px(6.0))
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(4.0))
+                                                        .cursor_pointer()
+                                                        .when(model_menu_open, |button| {
+                                                            button
+                                                                .bg(Theme::composer_control_hover())
+                                                        })
+                                                        .hover(|style| {
+                                                            style
+                                                                .bg(Theme::composer_control_hover())
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            |app, _event, _window, cx| {
+                                                                app.toggle_model_menu(cx);
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.5))
+                                                                .text_color(Theme::text_secondary())
+                                                                .child(model_label),
+                                                        )
+                                                        .child(
+                                                            svg()
+                                                                .path("icons/chevron-down.svg")
+                                                                .size(px(12.0))
+                                                                .text_color(Theme::icon_default()),
+                                                        ),
+                                                )
+                                                .when(model_menu_open, |container| {
+                                                    container.child(
+                                                        deferred(
+                                                            anchored()
+                                                                .anchor(Anchor::BottomLeft)
+                                                                .offset(point(px(0.0), px(-36.0)))
+                                                                .snap_to_window_with_margin(px(
+                                                                    12.0,
+                                                                ))
+                                                                .child(render_model_menu(
+                                                                    models.clone(),
+                                                                    active_model_id.clone(),
+                                                                    cx,
+                                                                )),
+                                                        )
+                                                        .priority(10),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("task-creator-effort-btn")
+                                                .px(px(8.0))
+                                                .py(px(4.0))
+                                                .rounded(px(6.0))
+                                                .cursor_pointer()
+                                                .hover(|style| {
+                                                    style.bg(Theme::composer_control_hover())
+                                                })
+                                                .on_click(cx.listener(
+                                                    |app, _event, _window, cx| {
+                                                        app.cycle_reasoning_effort(cx);
+                                                    },
+                                                ))
+                                                .text_size(px(12.5))
+                                                .text_color(Theme::text_muted())
+                                                .child(effort_label),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("task-creator-submit-btn")
+                                        .px(px(14.0))
+                                        .py(px(6.0))
+                                        .rounded(px(8.0))
+                                        .bg(Theme::text_primary())
+                                        .cursor_pointer()
+                                        .hover(|style| style.opacity(0.9))
+                                        .on_click(cx.listener(|app, _event, window, cx| {
+                                            app.trigger_submit_new_task(window, cx);
+                                        }))
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0x141414))
+                                        .child(selected_mode.cta_label()),
+                                ),
+                        ),
                 )
                 .child(
                     div()
-                        .border_b_1()
-                        .border_dashed()
-                        .border_color(Theme::underline_muted())
-                        .child(format!("{project_name}?")),
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(11.5))
+                        .text_color(Theme::text_subtle())
+                        .child(selected_mode.description())
+                        .child("Enter to start  ·  ⌘K to jump"),
                 ),
-        )
-        .child(
-            div()
-                .text_size(px(12.5))
-                .text_color(Theme::text_subtle())
-                .child("Scope → Subagents → Dragonfly Review → Verified PR Stack  ·  ⌘K to jump"),
         )
 }
 
-fn render_phase_stepper(
-    current: ProjectPhase,
-    active_dot_color: gpui::Hsla,
-) -> impl IntoElement {
+fn render_phase_stepper(current: ProjectPhase, active_dot_color: gpui::Hsla) -> impl IntoElement {
     const STEPS: [(ProjectPhase, &str); 6] = [
         (ProjectPhase::Scoping, "Scope"),
         (ProjectPhase::Executing, "Build"),
@@ -874,20 +1479,10 @@ fn render_phase_stepper(
                 .items_center()
                 .gap(px(5.0))
                 .when(is_current, |pill| {
-                    pill.child(
-                        div()
-                            .size(px(6.0))
-                            .rounded_full()
-                            .bg(active_dot_color),
-                    )
+                    pill.child(div().size(px(6.0)).rounded_full().bg(active_dot_color))
                 })
                 .when(is_done, |pill| {
-                    pill.child(
-                        div()
-                            .size(px(5.0))
-                            .rounded_full()
-                            .bg(rgb(0x5fa876)),
-                    )
+                    pill.child(div().size(px(5.0)).rounded_full().bg(rgb(0x5fa876)))
                 })
                 .child(
                     div()
@@ -1553,7 +2148,10 @@ fn render_right_panel(
             |panel, branch| panel.child(inspector_row("Worktree Branch", branch)),
         )
         .child(inspector_row("Runtime", state.runtime_label.clone()))
-        .child(inspector_row("Permissions", state.access_level.label().to_string()))
+        .child(inspector_row(
+            "Permissions",
+            state.access_level.label().to_string(),
+        ))
         .child(inspector_row("Harness", "Buster (pi baseline)".to_string()))
         .child(inspector_row(
             "Reasoning",
@@ -1568,12 +2166,30 @@ fn render_right_panel(
             let is_archived = project.archived;
             let clear_project_id = project.id.clone();
             let pipeline_snapshot = project.pipeline.clone();
+            let task_mode = project.task_mode;
+            let pattern_label = project.pipeline.saved_pattern_name.clone().or_else(|| {
+                project.pattern_id.as_deref().and_then(|pattern_id| {
+                    app.analysis_patterns
+                        .iter()
+                        .find(|item| item.id == pattern_id)
+                        .map(|item| item.name.clone())
+                })
+            });
             let has_temp = project
                 .subagents
                 .iter()
                 .any(|sub| sub.kind == SubagentKind::Temporary);
             panel
-                .child(render_pipeline_gates_inspector(pipeline_snapshot))
+                .child(inspector_row("Mode", task_mode.label().to_string()))
+                .when(task_mode == TaskMode::Analysis, |section| {
+                    section.child(inspector_row(
+                        "Pattern",
+                        pattern_label.unwrap_or_else(|| "Pending capture".to_string()),
+                    ))
+                })
+                .when(task_mode == TaskMode::Coding, |section| {
+                    section.child(render_pipeline_gates_inspector(pipeline_snapshot))
+                })
                 .when_some(project_spec, |section, spec| {
                     section.child(render_spec_inspector(spec))
                 })
@@ -1701,7 +2317,9 @@ fn render_right_panel(
                                             .flex()
                                             .justify_center()
                                             .cursor_pointer()
-                                            .hover(|style| style.bg(Theme::composer_control_hover()))
+                                            .hover(|style| {
+                                                style.bg(Theme::composer_control_hover())
+                                            })
                                             .on_click(cx.listener(|app, _event, _window, cx| {
                                                 app.set_active_project_group(None, cx);
                                             }))
@@ -1713,12 +2331,8 @@ fn render_right_panel(
                         )
                         .when(!existing_groups.is_empty(), |section| {
                             section.child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .gap(px(5.0))
-                                    .children(existing_groups.into_iter().map(|group_name| {
+                                div().flex().flex_row().flex_wrap().gap(px(5.0)).children(
+                                    existing_groups.into_iter().map(|group_name| {
                                         let is_current =
                                             current_group.as_deref() == Some(group_name.as_str());
                                         let pick_name = group_name.clone();
@@ -1749,199 +2363,209 @@ fn render_right_panel(
                                             .text_size(px(11.5))
                                             .text_color(Theme::text_secondary())
                                             .child(group_name)
-                                    })),
+                                    }),
+                                ),
                             )
                         }),
                 )
                 .child(
-                div()
-                    .pt(px(8.0))
-                    .border_t_1()
-                    .border_color(Theme::divider())
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(Theme::text_primary())
-                                    .child(format!("Subagents ({})", project.subagents.len())),
-                            )
-                            .when(has_temp, |header| {
-                                header.child(
+                    div()
+                        .pt(px(8.0))
+                        .border_t_1()
+                        .border_color(Theme::divider())
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
                                     div()
-                                        .id("clear-temp-subagents-btn")
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(5.0))
-                                        .cursor_pointer()
-                                        .hover(|style| style.bg(Theme::sidebar_item_hover()))
-                                        .on_click(cx.listener(move |app, _event, _window, cx| {
-                                            app.clear_temporary_subagents(&clear_project_id, cx);
-                                        }))
-                                        .text_size(px(11.0))
-                                        .text_color(Theme::text_muted())
-                                        .child("Clear temp"),
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Theme::text_primary())
+                                        .child(format!("Subagents ({})", project.subagents.len())),
                                 )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(6.0))
-                            .rounded(px(8.0))
-                            .bg(Theme::composer_card_bg())
-                            .border_1()
-                            .border_color(Theme::composer_card_border())
-                            .child(app.subagent_name_input.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .id("add-perm-subagent-btn")
-                                    .flex_1()
-                                    .py(px(5.0))
-                                    .rounded(px(7.0))
-                                    .bg(Theme::composer_card_bg())
-                                    .border_1()
-                                    .border_color(Theme::composer_card_border())
-                                    .flex()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(Theme::composer_control_hover()))
-                                    .on_click(cx.listener(|app, _event, window, cx| {
-                                        app.trigger_create_subagent(
-                                            SubagentKind::Permanent,
-                                            window,
-                                            cx,
-                                        );
-                                    }))
-                                    .text_size(px(11.5))
-                                    .text_color(Theme::text_secondary())
-                                    .child("+ Permanent"),
-                            )
-                            .child(
-                                div()
-                                    .id("add-temp-subagent-btn")
-                                    .flex_1()
-                                    .py(px(5.0))
-                                    .rounded(px(7.0))
-                                    .bg(Theme::composer_card_bg())
-                                    .border_1()
-                                    .border_color(Theme::composer_card_border())
-                                    .flex()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(Theme::composer_control_hover()))
-                                    .on_click(cx.listener(|app, _event, window, cx| {
-                                        app.trigger_create_subagent(
-                                            SubagentKind::Temporary,
-                                            window,
-                                            cx,
-                                        );
-                                    }))
-                                    .text_size(px(11.5))
-                                    .text_color(Theme::text_secondary())
-                                    .child("+ Temporary"),
-                            ),
-                    )
-                    .children(project.subagents.into_iter().map(|subagent| {
-                        let is_selected =
-                            active_subagent_id.as_deref() == Some(subagent.id.as_str());
-                        let select_project_id = project.id.clone();
-                        let select_sub_id = subagent.id.clone();
-                        let delete_project_id = project.id.clone();
-                        let delete_sub_id = subagent.id.clone();
-                        let dot_color = match subagent.status {
-                            SubagentStatus::Running => Theme::accent_caution(),
-                            SubagentStatus::Completed => rgb(0x5fa876).into(),
-                            SubagentStatus::Failed => rgb(0xd45b5b).into(),
-                            SubagentStatus::Idle => Theme::text_subtle(),
-                        };
-                        div()
-                            .id(SharedString::from(format!("inspector-sub-{}", subagent.id)))
-                            .px(px(8.0))
-                            .py(px(6.0))
-                            .rounded(px(7.0))
-                            .when(is_selected, |row| row.bg(Theme::sidebar_item_active()))
-                            .when(!is_selected, |row| {
-                                row.hover(|style| style.bg(Theme::sidebar_item_hover()))
-                            })
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "inspector-sub-open-{}",
-                                        subagent.id
-                                    )))
-                                    .flex_1()
-                                    .min_w_0()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |app, _event, window, cx| {
-                                        app.select_subagent(
-                                            &select_project_id,
-                                            &select_sub_id,
-                                            window,
-                                            cx,
-                                        );
-                                    }))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(7.0))
-                                    .child(div().size(px(6.0)).rounded_full().bg(dot_color))
-                                    .child(
+                                .when(has_temp, |header| {
+                                    header.child(
                                         div()
-                                            .flex_1()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .truncate()
-                                            .text_size(px(12.5))
-                                            .text_color(Theme::text_secondary())
-                                            .child(subagent.name),
+                                            .id("clear-temp-subagents-btn")
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(Theme::sidebar_item_hover()))
+                                            .on_click(cx.listener(
+                                                move |app, _event, _window, cx| {
+                                                    app.clear_temporary_subagents(
+                                                        &clear_project_id,
+                                                        cx,
+                                                    );
+                                                },
+                                            ))
+                                            .text_size(px(11.0))
+                                            .text_color(Theme::text_muted())
+                                            .child("Clear temp"),
                                     )
-                                    .child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .text_color(Theme::text_subtle())
-                                            .child(subagent.kind.label()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "inspector-sub-del-{}",
-                                        subagent.id
-                                    )))
-                                    .px(px(5.0))
-                                    .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(Theme::composer_control_hover()))
-                                    .on_click(cx.listener(move |app, _event, _window, cx| {
-                                        app.delete_subagent(&delete_project_id, &delete_sub_id, cx);
-                                    }))
-                                    .text_size(px(12.0))
-                                    .text_color(Theme::text_muted())
-                                    .child("×"),
-                            )
-                    })),
-            )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(6.0))
+                                .rounded(px(8.0))
+                                .bg(Theme::composer_card_bg())
+                                .border_1()
+                                .border_color(Theme::composer_card_border())
+                                .child(app.subagent_name_input.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id("add-perm-subagent-btn")
+                                        .flex_1()
+                                        .py(px(5.0))
+                                        .rounded(px(7.0))
+                                        .bg(Theme::composer_card_bg())
+                                        .border_1()
+                                        .border_color(Theme::composer_card_border())
+                                        .flex()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(Theme::composer_control_hover()))
+                                        .on_click(cx.listener(|app, _event, window, cx| {
+                                            app.trigger_create_subagent(
+                                                SubagentKind::Permanent,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .text_size(px(11.5))
+                                        .text_color(Theme::text_secondary())
+                                        .child("+ Permanent"),
+                                )
+                                .child(
+                                    div()
+                                        .id("add-temp-subagent-btn")
+                                        .flex_1()
+                                        .py(px(5.0))
+                                        .rounded(px(7.0))
+                                        .bg(Theme::composer_card_bg())
+                                        .border_1()
+                                        .border_color(Theme::composer_card_border())
+                                        .flex()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(Theme::composer_control_hover()))
+                                        .on_click(cx.listener(|app, _event, window, cx| {
+                                            app.trigger_create_subagent(
+                                                SubagentKind::Temporary,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .text_size(px(11.5))
+                                        .text_color(Theme::text_secondary())
+                                        .child("+ Temporary"),
+                                ),
+                        )
+                        .children(project.subagents.into_iter().map(|subagent| {
+                            let is_selected =
+                                active_subagent_id.as_deref() == Some(subagent.id.as_str());
+                            let select_project_id = project.id.clone();
+                            let select_sub_id = subagent.id.clone();
+                            let delete_project_id = project.id.clone();
+                            let delete_sub_id = subagent.id.clone();
+                            let dot_color = match subagent.status {
+                                SubagentStatus::Running => Theme::accent_caution(),
+                                SubagentStatus::Completed => rgb(0x5fa876).into(),
+                                SubagentStatus::Failed => rgb(0xd45b5b).into(),
+                                SubagentStatus::Idle => Theme::text_subtle(),
+                            };
+                            div()
+                                .id(SharedString::from(format!("inspector-sub-{}", subagent.id)))
+                                .px(px(8.0))
+                                .py(px(6.0))
+                                .rounded(px(7.0))
+                                .when(is_selected, |row| row.bg(Theme::sidebar_item_active()))
+                                .when(!is_selected, |row| {
+                                    row.hover(|style| style.bg(Theme::sidebar_item_hover()))
+                                })
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "inspector-sub-open-{}",
+                                            subagent.id
+                                        )))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |app, _event, window, cx| {
+                                            app.select_subagent(
+                                                &select_project_id,
+                                                &select_sub_id,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(7.0))
+                                        .child(div().size(px(6.0)).rounded_full().bg(dot_color))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .truncate()
+                                                .text_size(px(12.5))
+                                                .text_color(Theme::text_secondary())
+                                                .child(subagent.name),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(Theme::text_subtle())
+                                                .child(subagent.kind.label()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "inspector-sub-del-{}",
+                                            subagent.id
+                                        )))
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(Theme::composer_control_hover()))
+                                        .on_click(cx.listener(move |app, _event, _window, cx| {
+                                            app.delete_subagent(
+                                                &delete_project_id,
+                                                &delete_sub_id,
+                                                cx,
+                                            );
+                                        }))
+                                        .text_size(px(12.0))
+                                        .text_color(Theme::text_muted())
+                                        .child("×"),
+                                )
+                        })),
+                )
         })
         .child(
             div()
@@ -1976,7 +2600,10 @@ fn render_pipeline_gates_inspector(
         ("Dragonfly review passed", pipeline.review_passed),
         ("User review sign-off", pipeline.user_review_approved),
         ("PR stack verified", pipeline.stack_verified),
-        ("Published to GitHub", !pipeline.published_pr_urls.is_empty()),
+        (
+            "Published to GitHub",
+            !pipeline.published_pr_urls.is_empty(),
+        ),
     ];
     div()
         .pt(px(8.0))
@@ -1998,16 +2625,11 @@ fn render_pipeline_gates_inspector(
                 .flex_row()
                 .items_center()
                 .gap(px(7.0))
-                .child(
-                    div()
-                        .size(px(6.0))
-                        .rounded_full()
-                        .bg(if passed {
-                            rgb(0x5fa876).into()
-                        } else {
-                            Theme::text_disabled()
-                        }),
-                )
+                .child(div().size(px(6.0)).rounded_full().bg(if passed {
+                    rgb(0x5fa876).into()
+                } else {
+                    Theme::text_disabled()
+                }))
                 .child(
                     div()
                         .text_size(px(12.0))

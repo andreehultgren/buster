@@ -2,7 +2,7 @@ use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px, r
 
 use crate::components::{ActiveView, BusterApp};
 use crate::theme::Theme;
-use buster::state::{Project, SubagentStatus, WorkspaceState};
+use buster::state::{Project, SubagentStatus, TaskMode, WorkspaceState};
 
 pub fn render_sidebar(
     state: &WorkspaceState,
@@ -218,7 +218,7 @@ pub fn render_sidebar(
                         .child(primary_nav_row(
                             "nav-new-chat",
                             "icons/compose.svg",
-                            "New project",
+                            "New task",
                             active_view == ActiveView::Chat && active_project_id.is_none(),
                             cx.listener(|app, _event, window, cx| {
                                 app.start_new_project(window, cx);
@@ -890,6 +890,25 @@ fn render_project_item(
                         })
                         .child(project.name),
                 )
+                .when(project.task_mode != TaskMode::Coding, |row| {
+                    let (badge_bg, badge_color) = match project.task_mode {
+                        TaskMode::FastAnswer => (rgba(0x5fa87622), rgb(0x7cc892)),
+                        TaskMode::Analysis => (rgba(0x88c0d022), rgb(0x88c0d0)),
+                        TaskMode::Coding => (rgba(0xffffff10), rgb(0x9a9a9a)),
+                    };
+                    row.child(
+                        div()
+                            .flex_none()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(badge_bg)
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(badge_color)
+                            .child(project.task_mode.short_label()),
+                    )
+                })
                 .when(is_blocked, |row| {
                     row.child(
                         div()

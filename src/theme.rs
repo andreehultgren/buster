@@ -84,10 +84,6 @@ impl Theme {
         rgb(0x5b5b5b).into()
     }
 
-    pub fn underline_muted() -> Hsla {
-        rgb(0x6b6b6b).into()
-    }
-
     pub fn accent_access() -> Hsla {
         rgb(0xd46b38).into()
     }

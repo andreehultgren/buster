@@ -141,6 +141,15 @@ impl TextInput {
         cx.notify();
     }
 
+    pub fn set_placeholder(
+        &mut self,
+        placeholder: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.placeholder = placeholder.into();
+        cx.notify();
+    }
+
     pub fn text_snapshot(&self) -> String {
         self.content.to_string()
     }
@@ -704,7 +713,10 @@ impl TextInput {
         for paragraph in &self.last_paragraphs {
             let paragraph_bottom = paragraph.y_offset + paragraph.height;
             if local.y <= paragraph_bottom {
-                let relative_point = point(local.x.max(px(0.0)), (local.y - paragraph.y_offset).max(px(0.0)));
+                let relative_point = point(
+                    local.x.max(px(0.0)),
+                    (local.y - paragraph.y_offset).max(px(0.0)),
+                );
                 let local_index = match paragraph
                     .wrapped_line
                     .closest_index_for_position(relative_point, self.last_line_height)
@@ -921,12 +933,7 @@ impl EntityInputHandler for TextInput {
         _cx: &mut Context<Self>,
     ) -> Vec<Bounds<Pixels>> {
         let range = self.range_from_utf16(&range_utf16);
-        selection_rects_for_paragraphs(
-            &self.last_paragraphs,
-            range,
-            bounds,
-            self.last_line_height,
-        )
+        selection_rects_for_paragraphs(&self.last_paragraphs, range, bounds, self.last_line_height)
     }
 
     fn character_index_for_point(
@@ -981,10 +988,12 @@ impl Element for MultilineTextElement {
                 let input = input_entity.read(cx);
                 let min_height = line_height * input.min_lines;
                 let max_height = line_height * 7.0;
-                let width = known_dimensions.width.unwrap_or_else(|| match available_space.width {
-                    AvailableSpace::Definite(definite_width) => definite_width,
-                    AvailableSpace::MinContent | AvailableSpace::MaxContent => px(660.0),
-                });
+                let width = known_dimensions
+                    .width
+                    .unwrap_or_else(|| match available_space.width {
+                        AvailableSpace::Definite(definite_width) => definite_width,
+                        AvailableSpace::MinContent | AvailableSpace::MaxContent => px(660.0),
+                    });
                 let content = input.content.clone();
                 let placeholder = input.placeholder.clone();
                 let marked_range = input.marked_range.clone();

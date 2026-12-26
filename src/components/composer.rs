@@ -218,7 +218,7 @@ pub fn render_composer(
         )
 }
 
-fn render_model_menu(
+pub(crate) fn render_model_menu(
     models: Vec<ModelSummary>,
     active_model_id: String,
     cx: &mut Context<BusterApp>,
