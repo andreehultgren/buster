@@ -63,40 +63,30 @@ pub fn render_composer(
                         .items_center()
                         .justify_between()
                         .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .id("composer-access-btn")
-                                        .px(px(7.0))
-                                        .py(px(3.0))
-                                        .rounded(px(6.0))
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .cursor_pointer()
-                                        .hover(|style| style.bg(Theme::composer_control_hover()))
-                                        .on_click(cx.listener(|app, _event, _window, cx| {
-                                            app.cycle_access_level(cx);
-                                        }))
-                                        .child(
-                                            div()
-                                                .size(px(6.0))
-                                                .rounded_full()
-                                                .bg(access_color),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(access_color)
-                                                .child(access_label),
-                                        ),
-                                ),
+                            div().flex().flex_row().items_center().gap(px(8.0)).child(
+                                div()
+                                    .id("composer-access-btn")
+                                    .px(px(7.0))
+                                    .py(px(3.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(Theme::composer_control_hover()))
+                                    .on_click(cx.listener(|app, _event, _window, cx| {
+                                        app.cycle_access_level(cx);
+                                    }))
+                                    .child(div().size(px(6.0)).rounded_full().bg(access_color))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(access_color)
+                                            .child(access_label),
+                                    ),
+                            ),
                         )
                         .child(
                             div()
@@ -124,9 +114,11 @@ pub fn render_composer(
                                                 .hover(|style| {
                                                     style.bg(Theme::composer_control_hover())
                                                 })
-                                                .on_click(cx.listener(|app, _event, _window, cx| {
-                                                    app.toggle_model_menu(cx);
-                                                }))
+                                                .on_click(cx.listener(
+                                                    |app, _event, _window, cx| {
+                                                        app.toggle_model_menu(cx);
+                                                    },
+                                                ))
                                                 .child(
                                                     div()
                                                         .text_size(px(13.0))
@@ -214,10 +206,10 @@ pub fn render_composer(
                                         })
                                         .when(!is_active_streaming, |button| {
                                             button.child(
-                                            svg()
-                                                .path("icons/arrow-up.svg")
-                                                .size(px(15.0))
-                                                .text_color(Theme::send_button_icon()),
+                                                svg()
+                                                    .path("icons/arrow-up.svg")
+                                                    .size(px(15.0))
+                                                    .text_color(Theme::send_button_icon()),
                                             )
                                         }),
                                 ),
@@ -259,10 +251,12 @@ fn render_model_menu(
             let is_selected = model.id == active_model_id;
             let model_id = model.id.clone();
             let provider_badge = match model.provider.as_str() {
-                "anthropic-wif" => "Anthropic".to_string(),
-                "vertex-anthropic-adc" => "Anthropic (Vertex)".to_string(),
-                "openai-wif" => "OpenAI".to_string(),
-                "vertex-gemini-adc" => "Vertex".to_string(),
+                "anthropic" | "anthropic-wif" => "Anthropic".to_string(),
+                "vertex-anthropic" | "vertex-anthropic-adc" => "Anthropic (Vertex)".to_string(),
+                "openai" | "openai-wif" => "OpenAI".to_string(),
+                "vertex-gemini" | "vertex-gemini-adc" => "Vertex".to_string(),
+                "gemini-api" => "Gemini API".to_string(),
+                "openai-compatible" => "OpenAI-Compat".to_string(),
                 other => other.to_string(),
             };
             div()

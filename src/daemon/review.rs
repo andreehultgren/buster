@@ -125,12 +125,7 @@ pub async fn run_dragonfly_fanout_review(
         async move {
             let started_at = Instant::now();
             let raw = wif_client
-                .complete_single_turn_text(
-                    assigned_model.provider,
-                    &assigned_model.model,
-                    &system_prompt,
-                    &user_prompt,
-                )
+                .complete_single_turn_text(&assigned_model, &system_prompt, &user_prompt)
                 .await;
             let duration_ms = started_at.elapsed().as_millis() as u64;
             (
@@ -253,7 +248,12 @@ pub fn resolve_specialist_assignment(
     default_reviewer_model: &ModelDefinition,
 ) -> (String, ModelDefinition, String) {
     let candidate_ids: &[&str] = match specialist_id {
-        "correctness" => &["review-correctness", "correctness-reviewer", "correctness", "reviewer"],
+        "correctness" => &[
+            "review-correctness",
+            "correctness-reviewer",
+            "correctness",
+            "reviewer",
+        ],
         "simplification" => &[
             "review-simplification",
             "simplification-reviewer",
@@ -266,7 +266,12 @@ pub fn resolve_specialist_assignment(
             "deploy-edge",
             "reviewer",
         ],
-        "comments" => &["comment-reviewer", "review-comments", "comments", "reviewer"],
+        "comments" => &[
+            "comment-reviewer",
+            "review-comments",
+            "comments",
+            "reviewer",
+        ],
         "dedup" => &["dedup-reviewer", "review-dedup", "dedup", "reviewer"],
         "tests" => &["test-reviewer", "review-tests", "tester", "reviewer"],
         _ => &["reviewer"],
@@ -630,8 +635,12 @@ async fn collect_diff_bundle(cwd: &Path) -> Result<DiffBundle, String> {
             }
         }
     }
-    if let Ok(committed_files) =
-        run_cmd(cwd, "git", &["diff", "--name-only", &format!("{base_ref}...HEAD")]).await
+    if let Ok(committed_files) = run_cmd(
+        cwd,
+        "git",
+        &["diff", "--name-only", &format!("{base_ref}...HEAD")],
+    )
+    .await
     {
         for line in committed_files.lines() {
             let file = line.trim();
@@ -691,7 +700,14 @@ async fn collect_existing_pr_comments(cwd: &Path) -> Vec<String> {
     let Ok(raw) = run_cmd(
         cwd,
         "gh",
-        &["pr", "view", "--json", "reviews,comments", "-q", ".comments[].body"],
+        &[
+            "pr",
+            "view",
+            "--json",
+            "reviews,comments",
+            "-q",
+            ".comments[].body",
+        ],
     )
     .await
     else {

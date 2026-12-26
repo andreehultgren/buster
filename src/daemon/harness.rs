@@ -39,8 +39,7 @@ pub async fn run_harness(
     };
     wif_client
         .run_agent_turn(
-            run_context.model.provider,
-            &run_context.model.model,
+            &run_context.model,
             &run_context.history,
             &tool_context,
             run_context.project_spec,

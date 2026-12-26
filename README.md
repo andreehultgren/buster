@@ -71,34 +71,58 @@ cargo run --bin buster
 
 ### Configuration (`~/.buster/config.toml`)
 
-All personal/provider settings live outside the repo in `~/.buster/config.toml` (auto-created on first run):
+All personal and provider settings live outside the repo in `~/.buster/config.toml` (auto-created on first run). Provider sections can be written under `[wif.*]` or `[providers.*]`.
+
+#### Supported authentication methods
+
+- **API keys** — direct (`api_key`), custom env var (`api_key_env`), secret-manager command (`api_key_command`, e.g. `security find-generic-password ...` or `op read ...`), or standard env vars (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `OPENAI_COMPATIBLE_API_KEY`), with optional custom header (`api_key_header`, e.g. `api-key` for Azure OpenAI).
+- **Bearer / OAuth tokens** — `bearer_token`, `bearer_token_env`, `bearer_token_command`, or `ANTHROPIC_AUTH_TOKEN` / `OPENAI_AUTH_TOKEN` / `GEMINI_AUTH_TOKEN`.
+- **Workload Identity Federation (WIF)** — GCP ID token (`gcloud` impersonation or GCE metadata) exchanged for Anthropic 1P or OpenAI OAuth tokens.
+- **Google Cloud Vertex AI** — GCP ADC (`gcloud auth application-default login` or GCE metadata), service account impersonation (`google_service_account`), direct/command access tokens (`access_token*` / `GOOGLE_OAUTH_ACCESS_TOKEN`), or Vertex AI Express Mode API keys.
+- **Gemini AI Studio (`gemini_api`)** — Google AI Studio `v1beta` API via `x-goog-api-key` or bearer token.
+- **OpenAI-compatible endpoints (`openai_compatible`)** — OpenRouter, Ollama, LM Studio, vLLM, Groq, LiteLLM, Azure Chat Completions, etc., with optional auth (no auth needed for local servers), `extra_headers`, and per-model `base_url` / credential overrides.
+- **Explicit mode pinning** — optional `auth_mode` (`"auto"`, `"wif"`, `"api_key"`, `"bearer"`, `"adc"`, `"none"`) at the provider or `[[models]]` level.
 
 ```toml
 port = 7842
 allowed_tailscale_logins = ["you@example.com"]
 branch_prefix = "yourname"
 
+# Anthropic (auto-detects WIF if configured, else ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN)
 [wif.anthropic]
-google_service_account = ""
-federation_rule_id = ""
-organization_id = ""
-workspace_id = ""
 base_url = "https://api.anthropic.com"
+# api_key_env = "ANTHROPIC_API_KEY"
+# api_key_command = "op read op://Private/Anthropic/api_key"
+# bearer_token_env = "ANTHROPIC_AUTH_TOKEN"
+# Or WIF:
+# google_service_account = "sa@project.iam.gserviceaccount.com"
+# federation_rule_id = "fdrl_..."
+# organization_id = "org_..."
+# workspace_id = "wrkspc_..."
 
+# OpenAI Responses API (auto-detects WIF if configured, else OPENAI_API_KEY / OPENAI_AUTH_TOKEN)
+[wif.openai]
+base_url = "https://api.openai.com/v1"
+# api_key_env = "OPENAI_API_KEY"
+# organization = "org_..."
+# project = "proj_..."
+
+# Vertex AI (GCP ADC, metadata, SA impersonation, access token, or Express Mode API key)
 [wif.vertex_anthropic]
 project = ""
 location = "global"
 
-[wif.openai]
-google_service_account = ""
-identity_provider_id = ""
-service_account_id = ""
-audience = "https://api.openai.com/v1"
-base_url = "https://api.openai.com/v1"
-
 [wif.vertex_gemini]
 project = ""
 location = "global"
+
+# Gemini AI Studio (GEMINI_API_KEY / GOOGLE_API_KEY)
+[wif.gemini_api]
+base_url = "https://generativelanguage.googleapis.com"
+
+# OpenAI-compatible (OpenRouter, Ollama, LM Studio, vLLM, Groq, LiteLLM, Azure)
+[wif.openai_compatible]
+base_url = "http://127.0.0.1:11434/v1"
 
 [integrations]
 brain_mcp_url = ""
@@ -109,6 +133,26 @@ id = "claude-sonnet-4-6"
 name = "Claude Sonnet 4.6"
 provider = "anthropic"
 model = "claude-sonnet-4-6"
+
+[[models]]
+id = "gpt-5-4"
+name = "GPT-5.4"
+provider = "openai"
+model = "gpt-5.4"
+
+[[models]]
+id = "gemini-2-5-pro"
+name = "Gemini 2.5 Pro"
+provider = "gemini_api"
+model = "gemini-2.5-pro"
+
+[[models]]
+id = "local-llama"
+name = "Llama 3.3 (Ollama)"
+provider = "openai_compatible"
+model = "llama3.3"
+auth_mode = "none"
+base_url = "http://127.0.0.1:11434/v1"
 ```
 
 ## Remote Control & Native iOS App

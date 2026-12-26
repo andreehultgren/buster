@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use futures_util::{StreamExt, future::join_all};
@@ -7,8 +8,8 @@ use tokio::process::Command;
 use tokio::sync::{RwLock, mpsc};
 
 use crate::config::{
-    AnthropicWifConfig, OpenAiWifConfig, VertexAnthropicConfig, VertexGeminiConfig, WifConfig,
-    WifProviderKind,
+    AnthropicWifConfig, AuthMode, ModelDefinition, OpenAiWifConfig, VertexAnthropicConfig,
+    VertexGeminiConfig, WifConfig, WifProviderKind, has_non_empty,
 };
 use crate::daemon::tools::{
     ToolContext, build_system_prompt, execute_tool, summarize_tool_call, tool_specs,
@@ -68,6 +69,32 @@ struct StreamFailure {
     emitted_output: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RequestAuth {
+    None,
+    Bearer(String),
+    Header { name: String, value: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedAnthropicAuth {
+    auth: RequestAuth,
+    include_oauth_beta: bool,
+    is_wif: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedOpenAiAuth {
+    auth: RequestAuth,
+    is_wif: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedVertexAuth {
+    auth: RequestAuth,
+    is_cached_adc: bool,
+}
+
 #[derive(Clone)]
 struct CachedToken {
     value: String,
@@ -107,15 +134,14 @@ impl WifClient {
     #[allow(clippy::too_many_arguments)]
     pub async fn run_agent_turn(
         &self,
-        provider: WifProviderKind,
-        model: &str,
+        model: &ModelDefinition,
         history: &[ChatMessage],
         tool_context: &ToolContext,
         initial_spec: Option<ProjectSpec>,
         reasoning_effort: ReasoningEffort,
         event_tx: mpsc::UnboundedSender<AgentStreamEvent>,
     ) -> Result<(), String> {
-        match provider {
+        match model.provider {
             WifProviderKind::Anthropic => {
                 let direct_result = self
                     .run_anthropic_loop(
@@ -130,7 +156,8 @@ impl WifClient {
                 match direct_result {
                     Ok(()) => Ok(()),
                     Err((direct_error, true))
-                        if should_fallback_to_vertex_anthropic(&direct_error) =>
+                        if !self.config.vertex_anthropic.project.trim().is_empty()
+                            && should_fallback_to_vertex_anthropic(&direct_error) =>
                     {
                         self.run_vertex_anthropic_loop(
                             model,
@@ -181,29 +208,54 @@ impl WifClient {
                 )
                 .await
             }
+            WifProviderKind::GeminiApi => {
+                self.run_gemini_api_loop(
+                    model,
+                    history,
+                    tool_context,
+                    initial_spec,
+                    reasoning_effort,
+                    event_tx,
+                )
+                .await
+            }
+            WifProviderKind::OpenAiCompatible => {
+                self.run_openai_compatible_loop(
+                    model,
+                    history,
+                    tool_context,
+                    initial_spec,
+                    reasoning_effort,
+                    event_tx,
+                )
+                .await
+            }
         }
     }
 
     pub async fn complete_single_turn_text(
         &self,
-        provider: WifProviderKind,
-        model: &str,
+        model: &ModelDefinition,
         system_prompt: &str,
         user_prompt: &str,
     ) -> Result<String, String> {
-        match provider {
+        match model.provider {
             WifProviderKind::Anthropic => {
                 match self
                     .complete_anthropic_once(model, system_prompt, user_prompt)
                     .await
                 {
                     Ok(text) => Ok(text),
-                    Err(direct_error) if should_fallback_to_vertex_anthropic(&direct_error) => self
-                        .complete_vertex_anthropic_once(model, system_prompt, user_prompt)
-                        .await
-                        .map_err(|vertex_error| {
-                            format!("{direct_error} (Vertex fallback failed: {vertex_error})")
-                        }),
+                    Err(direct_error)
+                        if !self.config.vertex_anthropic.project.trim().is_empty()
+                            && should_fallback_to_vertex_anthropic(&direct_error) =>
+                    {
+                        self.complete_vertex_anthropic_once(model, system_prompt, user_prompt)
+                            .await
+                            .map_err(|vertex_error| {
+                                format!("{direct_error} (Vertex fallback failed: {vertex_error})")
+                            })
+                    }
                     Err(error) => Err(error),
                 }
             }
@@ -219,36 +271,42 @@ impl WifClient {
                 self.complete_vertex_gemini_once(model, system_prompt, user_prompt)
                     .await
             }
+            WifProviderKind::GeminiApi => {
+                self.complete_gemini_api_once(model, system_prompt, user_prompt)
+                    .await
+            }
+            WifProviderKind::OpenAiCompatible => {
+                self.complete_openai_compatible_once(model, system_prompt, user_prompt)
+                    .await
+            }
         }
     }
 
     async fn complete_anthropic_once(
         &self,
-        model: &str,
+        model: &ModelDefinition,
         system_prompt: &str,
         user_prompt: &str,
     ) -> Result<String, String> {
-        let endpoint = format!(
-            "{}/v1/messages",
-            self.config.anthropic.base_url.trim_end_matches('/')
-        );
-        let bearer = self.get_anthropic_token().await?;
+        let base_url =
+            effective_base_url(model.base_url.as_deref(), &self.config.anthropic.base_url);
+        let endpoint = format!("{}/v1/messages", base_url.trim_end_matches('/'));
+        let resolved_auth = self.resolve_anthropic_auth(model).await?;
+        let extra_headers =
+            merge_headers(&self.config.anthropic.extra_headers, &model.extra_headers);
         let mut body = json!({
-            "model": model,
+            "model": model.model,
             "max_tokens": 4096,
             "system": system_prompt,
             "messages": [{ "role": "user", "content": user_prompt }],
             "output_config": { "effort": "medium" },
         });
-        if let Some(thinking_config) = anthropic_thinking_config(model) {
+        if let Some(thinking_config) = anthropic_thinking_config(&model.model) {
             body["thinking"] = thinking_config;
         }
-        let response = self
-            .http
-            .post(&endpoint)
-            .header("authorization", format!("Bearer {bearer}"))
-            .header("anthropic-version", ANTHROPIC_VERSION)
-            .header("anthropic-beta", ANTHROPIC_OAUTH_BETA)
+        let request =
+            build_anthropic_request(&self.http, &endpoint, &resolved_auth, &extra_headers);
+        let response = request
             .json(&body)
             .send()
             .await
@@ -272,20 +330,30 @@ impl WifClient {
 
     async fn complete_vertex_anthropic_once(
         &self,
-        model: &str,
+        model: &ModelDefinition,
         system_prompt: &str,
         user_prompt: &str,
     ) -> Result<String, String> {
-        let VertexAnthropicConfig { project, location } = &self.config.vertex_anthropic;
-        let host = if location == "global" {
-            "https://aiplatform.googleapis.com".to_string()
-        } else {
-            format!("https://{location}-aiplatform.googleapis.com")
-        };
-        let endpoint = format!(
-            "{host}/v1/projects/{project}/locations/{location}/publishers/anthropic/models/{model}:rawPredict"
+        let vertex_config = &self.config.vertex_anthropic;
+        let project = vertex_config.project.trim();
+        if project.is_empty() {
+            return Err(
+                "Vertex Anthropic project is empty. Set [wif.vertex_anthropic].project in ~/.buster/config.toml."
+                    .to_string(),
+            );
+        }
+        let location = vertex_config.location.trim();
+        let host = vertex_host(
+            model.base_url.as_deref(),
+            vertex_config.base_url.as_deref(),
+            location,
         );
-        let access_token = self.get_vertex_access_token().await?;
+        let endpoint = format!(
+            "{host}/v1/projects/{project}/locations/{location}/publishers/anthropic/models/{}:rawPredict",
+            model.model
+        );
+        let resolved_auth = self.resolve_vertex_anthropic_auth(model).await?;
+        let extra_headers = merge_headers(&vertex_config.extra_headers, &model.extra_headers);
         let mut body = json!({
             "anthropic_version": VERTEX_ANTHROPIC_VERSION,
             "max_tokens": 4096,
@@ -293,14 +361,18 @@ impl WifClient {
             "messages": [{ "role": "user", "content": user_prompt }],
             "output_config": { "effort": "medium" },
         });
-        if let Some(thinking_config) = anthropic_thinking_config(model) {
+        if let Some(thinking_config) = anthropic_thinking_config(&model.model) {
             body["thinking"] = thinking_config;
         }
-        let response = self
-            .http
-            .post(&endpoint)
-            .header("authorization", format!("Bearer {access_token}"))
-            .header("x-goog-user-project", project)
+        let mut request = apply_request_auth_and_headers(
+            self.http.post(&endpoint),
+            &resolved_auth.auth,
+            &extra_headers,
+        );
+        if matches!(resolved_auth.auth, RequestAuth::Bearer(_)) {
+            request = request.header("x-goog-user-project", project);
+        }
+        let response = request
             .json(&body)
             .send()
             .await
@@ -324,21 +396,22 @@ impl WifClient {
 
     async fn complete_openai_once(
         &self,
-        model: &str,
+        model: &ModelDefinition,
         system_prompt: &str,
         user_prompt: &str,
     ) -> Result<String, String> {
-        let endpoint = format!(
-            "{}/responses",
-            self.config.openai.base_url.trim_end_matches('/')
+        let base_url = effective_base_url(model.base_url.as_deref(), &self.config.openai.base_url);
+        let endpoint = format!("{}/responses", base_url.trim_end_matches('/'));
+        let resolved_auth = self.resolve_openai_auth(model).await?;
+        let extra_headers = openai_headers(&self.config.openai, model);
+        let request = apply_request_auth_and_headers(
+            self.http.post(&endpoint),
+            &resolved_auth.auth,
+            &extra_headers,
         );
-        let bearer = self.get_openai_token().await?;
-        let response = self
-            .http
-            .post(&endpoint)
-            .header("authorization", format!("Bearer {bearer}"))
+        let response = request
             .json(&json!({
-                "model": model,
+                "model": model.model,
                 "instructions": system_prompt,
                 "input": [{ "role": "user", "content": user_prompt }],
                 "reasoning": { "effort": "medium" },
@@ -375,25 +448,37 @@ impl WifClient {
 
     async fn complete_vertex_gemini_once(
         &self,
-        model: &str,
+        model: &ModelDefinition,
         system_prompt: &str,
         user_prompt: &str,
     ) -> Result<String, String> {
-        let VertexGeminiConfig { project, location } = &self.config.vertex_gemini;
-        let host = if location == "global" {
-            "https://aiplatform.googleapis.com".to_string()
-        } else {
-            format!("https://{location}-aiplatform.googleapis.com")
-        };
-        let endpoint = format!(
-            "{host}/v1beta1/projects/{project}/locations/{location}/publishers/google/models/{model}:generateContent"
+        let vertex_config = &self.config.vertex_gemini;
+        let project = vertex_config.project.trim();
+        let location = vertex_config.location.trim();
+        let host = vertex_host(
+            model.base_url.as_deref(),
+            vertex_config.base_url.as_deref(),
+            location,
         );
-        let access_token = self.get_vertex_access_token().await?;
-        let response = self
-            .http
-            .post(&endpoint)
-            .header("authorization", format!("Bearer {access_token}"))
-            .header("x-goog-user-project", project)
+        let resolved_auth = self.resolve_vertex_gemini_auth(model).await?;
+        let endpoint = vertex_gemini_endpoint(
+            &host,
+            project,
+            location,
+            &model.model,
+            &resolved_auth.auth,
+            false,
+        )?;
+        let extra_headers = merge_headers(&vertex_config.extra_headers, &model.extra_headers);
+        let mut request = apply_request_auth_and_headers(
+            self.http.post(&endpoint),
+            &resolved_auth.auth,
+            &extra_headers,
+        );
+        if matches!(resolved_auth.auth, RequestAuth::Bearer(_)) && !project.is_empty() {
+            request = request.header("x-goog-user-project", project);
+        }
+        let response = request
             .json(&json!({
                 "systemInstruction": { "parts": [{ "text": system_prompt }] },
                 "contents": [{ "role": "user", "parts": [{ "text": user_prompt }] }],
@@ -423,10 +508,103 @@ impl WifClient {
         Ok(extract_gemini_plain_text(&parts))
     }
 
+    async fn complete_gemini_api_once(
+        &self,
+        model: &ModelDefinition,
+        system_prompt: &str,
+        user_prompt: &str,
+    ) -> Result<String, String> {
+        let base_url =
+            effective_base_url(model.base_url.as_deref(), &self.config.gemini_api.base_url);
+        let endpoint = format!(
+            "{}/v1beta/models/{}:generateContent",
+            base_url.trim_end_matches('/'),
+            model.model
+        );
+        let auth = self.resolve_gemini_api_auth(model).await?;
+        let extra_headers =
+            merge_headers(&self.config.gemini_api.extra_headers, &model.extra_headers);
+        let mut body = json!({
+            "systemInstruction": { "parts": [{ "text": system_prompt }] },
+            "contents": [{ "role": "user", "parts": [{ "text": user_prompt }] }],
+        });
+        if let Some(thinking_config) =
+            gemini_api_thinking_config(&model.model, ReasoningEffort::Medium)
+        {
+            body["generationConfig"] = json!({ "thinkingConfig": thinking_config });
+        }
+        let response =
+            apply_request_auth_and_headers(self.http.post(&endpoint), &auth, &extra_headers)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|error| format!("Gemini API request failed: {error}"))?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(format!("Gemini API returned {status}: {body}"));
+        }
+        let parsed: Value = response
+            .json()
+            .await
+            .map_err(|error| format!("failed parsing Gemini API response: {error}"))?;
+        let parts = parsed
+            .get("candidates")
+            .and_then(Value::as_array)
+            .and_then(|list| list.first())
+            .and_then(|candidate| candidate.get("content"))
+            .and_then(|content| content.get("parts"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Ok(extract_gemini_plain_text(&parts))
+    }
+
+    async fn complete_openai_compatible_once(
+        &self,
+        model: &ModelDefinition,
+        system_prompt: &str,
+        user_prompt: &str,
+    ) -> Result<String, String> {
+        let base_url = effective_base_url(
+            model.base_url.as_deref(),
+            &self.config.openai_compatible.base_url,
+        );
+        let endpoint = openai_compatible_chat_endpoint(base_url);
+        let auth = self.resolve_openai_compatible_auth(model).await?;
+        let extra_headers = merge_headers(
+            &self.config.openai_compatible.extra_headers,
+            &model.extra_headers,
+        );
+        let response =
+            apply_request_auth_and_headers(self.http.post(&endpoint), &auth, &extra_headers)
+                .json(&json!({
+                    "model": model.model,
+                    "messages": [
+                        { "role": "system", "content": system_prompt },
+                        { "role": "user", "content": user_prompt }
+                    ],
+                    "stream": false,
+                }))
+                .send()
+                .await
+                .map_err(|error| format!("OpenAI-compatible request failed: {error}"))?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(format!("OpenAI-compatible API returned {status}: {body}"));
+        }
+        let parsed: Value = response
+            .json()
+            .await
+            .map_err(|error| format!("failed parsing OpenAI-compatible response: {error}"))?;
+        Ok(extract_openai_compat_message_text(&parsed))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_anthropic_loop(
         &self,
-        model: &str,
+        model: &ModelDefinition,
         history: &[ChatMessage],
         tool_context: &ToolContext,
         fallback_spec: Option<ProjectSpec>,
@@ -447,10 +625,11 @@ impl WifClient {
             })
             .collect();
 
-        let endpoint = format!(
-            "{}/v1/messages",
-            self.config.anthropic.base_url.trim_end_matches('/')
-        );
+        let base_url =
+            effective_base_url(model.base_url.as_deref(), &self.config.anthropic.base_url);
+        let endpoint = format!("{}/v1/messages", base_url.trim_end_matches('/'));
+        let extra_headers =
+            merge_headers(&self.config.anthropic.extra_headers, &model.extra_headers);
         let effort = match reasoning_effort {
             ReasoningEffort::Low => "low",
             ReasoningEffort::Medium => "medium",
@@ -478,7 +657,7 @@ impl WifClient {
                 })
                 .collect();
             let mut body = json!({
-                "model": model,
+                "model": model.model,
                 "max_tokens": ANTHROPIC_MAX_TOKENS,
                 "cache_control": { "type": "ephemeral" },
                 "system": system_prompt,
@@ -487,12 +666,18 @@ impl WifClient {
                 "messages": messages,
                 "output_config": { "effort": effort },
             });
-            if let Some(thinking_config) = anthropic_thinking_config(model) {
+            if let Some(thinking_config) = anthropic_thinking_config(&model.model) {
                 body["thinking"] = thinking_config;
             }
 
             let sse_output = self
-                .run_anthropic_round_with_retries(&endpoint, &body, &event_tx)
+                .run_anthropic_round_with_retries(
+                    model,
+                    &endpoint,
+                    &extra_headers,
+                    &body,
+                    &event_tx,
+                )
                 .await
                 .map_err(|failure| (failure.message, round == 0 && !failure.emitted_output))?;
 
@@ -596,29 +781,27 @@ impl WifClient {
 
     async fn run_anthropic_round_with_retries(
         &self,
+        model: &ModelDefinition,
         endpoint: &str,
+        extra_headers: &BTreeMap<String, String>,
         body: &Value,
         event_tx: &mpsc::UnboundedSender<AgentStreamEvent>,
     ) -> Result<AnthropicSseOutput, StreamFailure> {
         let mut refreshed_auth = false;
         for attempt in 0..=MAX_REQUEST_RETRIES {
-            let bearer = self
-                .get_anthropic_token()
+            let resolved_auth = self
+                .resolve_anthropic_auth(model)
                 .await
                 .map_err(|message| StreamFailure {
                     message,
                     retryable: false,
                     emitted_output: false,
                 })?;
-            let send_result = self
-                .http
-                .post(endpoint)
-                .header("authorization", format!("Bearer {bearer}"))
-                .header("anthropic-version", ANTHROPIC_VERSION)
-                .header("anthropic-beta", ANTHROPIC_OAUTH_BETA)
-                .json(body)
-                .send()
-                .await;
+            let send_result =
+                build_anthropic_request(&self.http, endpoint, &resolved_auth, extra_headers)
+                    .json(body)
+                    .send()
+                    .await;
             let response = match send_result {
                 Ok(response) => response,
                 Err(error) => {
@@ -643,7 +826,10 @@ impl WifClient {
                     .and_then(|value| value.to_str().ok())
                     .map(ToString::to_string);
                 let response_body = response.text().await.unwrap_or_default();
-                if status == reqwest::StatusCode::UNAUTHORIZED && !refreshed_auth {
+                if status == reqwest::StatusCode::UNAUTHORIZED
+                    && resolved_auth.is_wif
+                    && !refreshed_auth
+                {
                     refreshed_auth = true;
                     *self.anthropic_token.write().await = None;
                     continue;
@@ -682,7 +868,7 @@ impl WifClient {
     #[allow(clippy::too_many_arguments)]
     async fn run_vertex_anthropic_loop(
         &self,
-        model: &str,
+        model: &ModelDefinition,
         history: &[ChatMessage],
         tool_context: &ToolContext,
         fallback_spec: Option<ProjectSpec>,
@@ -703,15 +889,25 @@ impl WifClient {
             })
             .collect();
 
-        let VertexAnthropicConfig { project, location } = &self.config.vertex_anthropic;
-        let host = if location == "global" {
-            "https://aiplatform.googleapis.com".to_string()
-        } else {
-            format!("https://{location}-aiplatform.googleapis.com")
-        };
-        let endpoint = format!(
-            "{host}/v1/projects/{project}/locations/{location}/publishers/anthropic/models/{model}:streamRawPredict"
+        let vertex_config = &self.config.vertex_anthropic;
+        let project = vertex_config.project.trim();
+        if project.is_empty() {
+            return Err(
+                "Vertex Anthropic project is empty. Set [wif.vertex_anthropic].project in ~/.buster/config.toml."
+                    .to_string(),
+            );
+        }
+        let location = vertex_config.location.trim();
+        let host = vertex_host(
+            model.base_url.as_deref(),
+            vertex_config.base_url.as_deref(),
+            location,
         );
+        let endpoint = format!(
+            "{host}/v1/projects/{project}/locations/{location}/publishers/anthropic/models/{}:streamRawPredict",
+            model.model
+        );
+        let extra_headers = merge_headers(&vertex_config.extra_headers, &model.extra_headers);
         let effort = match reasoning_effort {
             ReasoningEffort::Low => "low",
             ReasoningEffort::Medium => "medium",
@@ -747,12 +943,19 @@ impl WifClient {
                 "messages": messages,
                 "output_config": { "effort": effort },
             });
-            if let Some(thinking_config) = anthropic_thinking_config(model) {
+            if let Some(thinking_config) = anthropic_thinking_config(&model.model) {
                 body["thinking"] = thinking_config;
             }
 
             let sse_output = self
-                .run_vertex_anthropic_round_with_retries(&endpoint, project, &body, &event_tx)
+                .run_vertex_anthropic_round_with_retries(
+                    model,
+                    &endpoint,
+                    project,
+                    &extra_headers,
+                    &body,
+                    &event_tx,
+                )
                 .await
                 .map_err(|failure| failure.message)?;
 
@@ -855,29 +1058,32 @@ impl WifClient {
 
     async fn run_vertex_anthropic_round_with_retries(
         &self,
+        model: &ModelDefinition,
         endpoint: &str,
         project: &str,
+        extra_headers: &BTreeMap<String, String>,
         body: &Value,
         event_tx: &mpsc::UnboundedSender<AgentStreamEvent>,
     ) -> Result<AnthropicSseOutput, StreamFailure> {
         let mut refreshed_auth = false;
         for attempt in 0..=MAX_REQUEST_RETRIES {
-            let access_token = self
-                .get_vertex_access_token()
-                .await
-                .map_err(|message| StreamFailure {
-                    message,
-                    retryable: false,
-                    emitted_output: false,
-                })?;
-            let send_result = self
-                .http
-                .post(endpoint)
-                .header("authorization", format!("Bearer {access_token}"))
-                .header("x-goog-user-project", project)
-                .json(body)
-                .send()
-                .await;
+            let resolved_auth =
+                self.resolve_vertex_anthropic_auth(model)
+                    .await
+                    .map_err(|message| StreamFailure {
+                        message,
+                        retryable: false,
+                        emitted_output: false,
+                    })?;
+            let mut request = apply_request_auth_and_headers(
+                self.http.post(endpoint),
+                &resolved_auth.auth,
+                extra_headers,
+            );
+            if matches!(resolved_auth.auth, RequestAuth::Bearer(_)) && !project.is_empty() {
+                request = request.header("x-goog-user-project", project);
+            }
+            let send_result = request.json(body).send().await;
             let response = match send_result {
                 Ok(response) => response,
                 Err(error) => {
@@ -902,7 +1108,10 @@ impl WifClient {
                     .and_then(|value| value.to_str().ok())
                     .map(ToString::to_string);
                 let response_body = response.text().await.unwrap_or_default();
-                if status == reqwest::StatusCode::UNAUTHORIZED && !refreshed_auth {
+                if status == reqwest::StatusCode::UNAUTHORIZED
+                    && resolved_auth.is_cached_adc
+                    && !refreshed_auth
+                {
                     refreshed_auth = true;
                     *self.vertex_token.write().await = None;
                     continue;
@@ -941,7 +1150,7 @@ impl WifClient {
     #[allow(clippy::too_many_arguments)]
     async fn run_openai_loop(
         &self,
-        model: &str,
+        model: &ModelDefinition,
         history: &[ChatMessage],
         tool_context: &ToolContext,
         fallback_spec: Option<ProjectSpec>,
@@ -967,10 +1176,9 @@ impl WifClient {
             ReasoningEffort::Medium => "medium",
             ReasoningEffort::High => "high",
         };
-        let endpoint = format!(
-            "{}/responses",
-            self.config.openai.base_url.trim_end_matches('/')
-        );
+        let base_url = effective_base_url(model.base_url.as_deref(), &self.config.openai.base_url);
+        let endpoint = format!("{}/responses", base_url.trim_end_matches('/'));
+        let extra_headers = openai_headers(&self.config.openai, model);
         let mut plain_text_nudges: usize = 0;
 
         for _round in 0..MAX_TOOL_ROUNDS {
@@ -987,28 +1195,17 @@ impl WifClient {
                     })
                 })
                 .collect();
-            let bearer = self.get_openai_token().await?;
+            let body = json!({
+                "model": model.model,
+                "instructions": system_prompt,
+                "input": input,
+                "tools": openai_tools,
+                "reasoning": { "effort": effort, "summary": "auto" },
+                "stream": true,
+            });
             let response = self
-                .http
-                .post(&endpoint)
-                .header("authorization", format!("Bearer {bearer}"))
-                .json(&json!({
-                    "model": model,
-                    "instructions": system_prompt,
-                    "input": input,
-                    "tools": openai_tools,
-                    "reasoning": { "effort": effort, "summary": "auto" },
-                    "stream": true,
-                }))
-                .send()
-                .await
-                .map_err(|error| format!("OpenAI request failed: {error}"))?;
-
-            if !response.status().is_success() {
-                let status = response.status();
-                let body = response.text().await.unwrap_or_default();
-                return Err(format!("OpenAI API returned {status}: {body}"));
-            }
+                .send_openai_request_with_retries(model, &endpoint, &extra_headers, &body)
+                .await?;
 
             let (assistant_text, tool_calls) = consume_openai_sse(response, &event_tx).await?;
             if tool_calls.is_empty() {
@@ -1084,22 +1281,31 @@ impl WifClient {
     #[allow(clippy::too_many_arguments)]
     async fn run_vertex_gemini_loop(
         &self,
-        model: &str,
+        model: &ModelDefinition,
         history: &[ChatMessage],
         tool_context: &ToolContext,
         fallback_spec: Option<ProjectSpec>,
         reasoning_effort: ReasoningEffort,
         event_tx: mpsc::UnboundedSender<AgentStreamEvent>,
     ) -> Result<(), String> {
-        let VertexGeminiConfig { project, location } = &self.config.vertex_gemini;
-        let host = if location == "global" {
-            "https://aiplatform.googleapis.com".to_string()
-        } else {
-            format!("https://{location}-aiplatform.googleapis.com")
-        };
-        let endpoint = format!(
-            "{host}/v1beta1/projects/{project}/locations/{location}/publishers/google/models/{model}:streamGenerateContent?alt=sse"
+        let vertex_config = &self.config.vertex_gemini;
+        let project = vertex_config.project.trim();
+        let location = vertex_config.location.trim();
+        let host = vertex_host(
+            model.base_url.as_deref(),
+            vertex_config.base_url.as_deref(),
+            location,
         );
+        let initial_auth = self.resolve_vertex_gemini_auth(model).await?;
+        let endpoint = vertex_gemini_endpoint(
+            &host,
+            project,
+            location,
+            &model.model,
+            &initial_auth.auth,
+            true,
+        )?;
+        let extra_headers = merge_headers(&vertex_config.extra_headers, &model.extra_headers);
 
         let mut contents: Vec<Value> = history
             .iter()
@@ -1135,34 +1341,28 @@ impl WifClient {
                     })
                 })
                 .collect();
-            let access_token = self.get_vertex_access_token().await?;
-            let response = self
-                .http
-                .post(&endpoint)
-                .header("authorization", format!("Bearer {access_token}"))
-                .header("x-goog-user-project", project)
-                .json(&json!({
-                    "systemInstruction": {
-                        "parts": [{ "text": system_prompt }]
-                    },
-                    "contents": contents,
-                    "tools": [{ "functionDeclarations": declarations }],
-                    "generationConfig": {
-                        "thinkingConfig": {
-                            "thinkingLevel": thinking_level,
-                            "includeThoughts": true,
-                        }
+            let body = json!({
+                "systemInstruction": {
+                    "parts": [{ "text": system_prompt }]
+                },
+                "contents": contents,
+                "tools": [{ "functionDeclarations": declarations }],
+                "generationConfig": {
+                    "thinkingConfig": {
+                        "thinkingLevel": thinking_level,
+                        "includeThoughts": true,
                     }
-                }))
-                .send()
-                .await
-                .map_err(|error| format!("Vertex Gemini request failed: {error}"))?;
-
-            if !response.status().is_success() {
-                let status = response.status();
-                let body = response.text().await.unwrap_or_default();
-                return Err(format!("Vertex AI returned {status}: {body}"));
-            }
+                }
+            });
+            let response = self
+                .send_vertex_gemini_request_with_retries(
+                    model,
+                    &endpoint,
+                    project,
+                    &extra_headers,
+                    &body,
+                )
+                .await?;
 
             let (model_parts, tool_calls) = consume_vertex_sse(response, &event_tx).await?;
             if tool_calls.is_empty() {
@@ -1236,6 +1436,1229 @@ impl WifClient {
             "\n\n[Reached maximum tool-call rounds for this turn.]".to_string(),
         ));
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_gemini_api_loop(
+        &self,
+        model: &ModelDefinition,
+        history: &[ChatMessage],
+        tool_context: &ToolContext,
+        fallback_spec: Option<ProjectSpec>,
+        reasoning_effort: ReasoningEffort,
+        event_tx: mpsc::UnboundedSender<AgentStreamEvent>,
+    ) -> Result<(), String> {
+        let base_url =
+            effective_base_url(model.base_url.as_deref(), &self.config.gemini_api.base_url);
+        let endpoint = format!(
+            "{}/v1beta/models/{}:streamGenerateContent?alt=sse",
+            base_url.trim_end_matches('/'),
+            model.model
+        );
+        let extra_headers =
+            merge_headers(&self.config.gemini_api.extra_headers, &model.extra_headers);
+
+        let mut contents: Vec<Value> = history
+            .iter()
+            .filter(|message| !message.body.trim().is_empty())
+            .map(|message| {
+                json!({
+                    "role": match message.role {
+                        MessageRole::User => "user",
+                        MessageRole::Assistant => "model",
+                    },
+                    "parts": [{ "text": message.body }],
+                })
+            })
+            .collect();
+
+        let mut plain_text_nudges: usize = 0;
+
+        for _round in 0..MAX_TOOL_ROUNDS {
+            let (phase, live_spec, system_prompt, specs) =
+                resolve_round_prompt_and_tools(tool_context, fallback_spec.as_ref()).await;
+            let declarations: Vec<Value> = specs
+                .iter()
+                .map(|spec| {
+                    json!({
+                        "name": spec.name,
+                        "description": spec.description,
+                        "parameters": spec.parameters,
+                    })
+                })
+                .collect();
+            let mut body = json!({
+                "systemInstruction": {
+                    "parts": [{ "text": system_prompt }]
+                },
+                "contents": contents,
+                "tools": [{ "functionDeclarations": declarations }],
+            });
+            if let Some(thinking_config) =
+                gemini_api_thinking_config(&model.model, reasoning_effort)
+            {
+                body["generationConfig"] = json!({ "thinkingConfig": thinking_config });
+            }
+            let response = self
+                .send_gemini_api_request_with_retries(model, &endpoint, &extra_headers, &body)
+                .await?;
+
+            let (model_parts, tool_calls) = consume_vertex_sse(response, &event_tx).await?;
+            if tool_calls.is_empty() {
+                let plain_text = extract_gemini_plain_text(&model_parts);
+                match enforce_orchestrator_exit_gate(
+                    phase,
+                    tool_context,
+                    &plain_text,
+                    &mut plain_text_nudges,
+                )
+                .await
+                {
+                    PlainTextExitAction::ContinueWithPrompt(nudge) => {
+                        if !model_parts.is_empty() {
+                            contents.push(json!({
+                                "role": "model",
+                                "parts": model_parts,
+                            }));
+                        }
+                        contents.push(json!({
+                            "role": "user",
+                            "parts": [{ "text": nudge }],
+                        }));
+                        continue;
+                    }
+                    PlainTextExitAction::AllowExit | PlainTextExitAction::AutoBlocked => {
+                        return Ok(());
+                    }
+                }
+            }
+            plain_text_nudges = 0;
+
+            contents.push(json!({
+                "role": "model",
+                "parts": model_parts,
+            }));
+
+            let executions = run_tracked_tool_batch(
+                &tool_calls,
+                phase,
+                live_spec.as_ref(),
+                tool_context,
+                &event_tx,
+            )
+            .await;
+            if batch_raised_blocker(&tool_calls, &executions) {
+                return Ok(());
+            }
+            let response_parts: Vec<Value> = tool_calls
+                .into_iter()
+                .zip(executions)
+                .map(|(call, execution)| {
+                    json!({
+                        "functionResponse": {
+                            "name": call.name,
+                            "response": {
+                                "output": execution.output,
+                                "is_error": execution.is_error,
+                            }
+                        }
+                    })
+                })
+                .collect();
+            contents.push(json!({
+                "role": "user",
+                "parts": response_parts,
+            }));
+        }
+
+        let _ = event_tx.send(AgentStreamEvent::TextDelta(
+            "\n\n[Reached maximum tool-call rounds for this turn.]".to_string(),
+        ));
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_openai_compatible_loop(
+        &self,
+        model: &ModelDefinition,
+        history: &[ChatMessage],
+        tool_context: &ToolContext,
+        fallback_spec: Option<ProjectSpec>,
+        _reasoning_effort: ReasoningEffort,
+        event_tx: mpsc::UnboundedSender<AgentStreamEvent>,
+    ) -> Result<(), String> {
+        let base_url = effective_base_url(
+            model.base_url.as_deref(),
+            &self.config.openai_compatible.base_url,
+        );
+        let endpoint = openai_compatible_chat_endpoint(base_url);
+        let extra_headers = merge_headers(
+            &self.config.openai_compatible.extra_headers,
+            &model.extra_headers,
+        );
+        let mut conversation: Vec<Value> = history
+            .iter()
+            .filter(|message| !message.body.trim().is_empty())
+            .map(|message| {
+                json!({
+                    "role": match message.role {
+                        MessageRole::User => "user",
+                        MessageRole::Assistant => "assistant",
+                    },
+                    "content": message.body,
+                })
+            })
+            .collect();
+
+        let mut plain_text_nudges: usize = 0;
+
+        for _round in 0..MAX_TOOL_ROUNDS {
+            let (phase, live_spec, system_prompt, specs) =
+                resolve_round_prompt_and_tools(tool_context, fallback_spec.as_ref()).await;
+            let mut messages = Vec::with_capacity(conversation.len() + 1);
+            messages.push(json!({
+                "role": "system",
+                "content": system_prompt,
+            }));
+            messages.extend(conversation.iter().cloned());
+            let tools: Vec<Value> = specs
+                .iter()
+                .map(|spec| {
+                    json!({
+                        "type": "function",
+                        "function": {
+                            "name": spec.name,
+                            "description": spec.description,
+                            "parameters": spec.parameters,
+                        }
+                    })
+                })
+                .collect();
+            let mut body = json!({
+                "model": model.model,
+                "messages": messages,
+                "stream": true,
+            });
+            if !tools.is_empty() {
+                body["tools"] = Value::Array(tools);
+            }
+            let response = self
+                .send_openai_compatible_request_with_retries(
+                    model,
+                    &endpoint,
+                    &extra_headers,
+                    &body,
+                )
+                .await?;
+            let (assistant_text, tool_calls) =
+                consume_openai_compatible_sse(response, &event_tx).await?;
+            if tool_calls.is_empty() {
+                match enforce_orchestrator_exit_gate(
+                    phase,
+                    tool_context,
+                    &assistant_text,
+                    &mut plain_text_nudges,
+                )
+                .await
+                {
+                    PlainTextExitAction::ContinueWithPrompt(nudge) => {
+                        if !assistant_text.is_empty() {
+                            conversation.push(json!({
+                                "role": "assistant",
+                                "content": assistant_text,
+                            }));
+                        }
+                        conversation.push(json!({
+                            "role": "user",
+                            "content": nudge,
+                        }));
+                        continue;
+                    }
+                    PlainTextExitAction::AllowExit | PlainTextExitAction::AutoBlocked => {
+                        return Ok(());
+                    }
+                }
+            }
+            plain_text_nudges = 0;
+
+            let serialized_tool_calls: Vec<Value> = tool_calls
+                .iter()
+                .map(|call| {
+                    json!({
+                        "id": call.id,
+                        "type": "function",
+                        "function": {
+                            "name": call.name,
+                            "arguments": call.args.to_string(),
+                        }
+                    })
+                })
+                .collect();
+            let assistant_content = if assistant_text.is_empty() {
+                Value::Null
+            } else {
+                Value::String(assistant_text)
+            };
+            conversation.push(json!({
+                "role": "assistant",
+                "content": assistant_content,
+                "tool_calls": serialized_tool_calls,
+            }));
+
+            let executions = run_tracked_tool_batch(
+                &tool_calls,
+                phase,
+                live_spec.as_ref(),
+                tool_context,
+                &event_tx,
+            )
+            .await;
+            if batch_raised_blocker(&tool_calls, &executions) {
+                return Ok(());
+            }
+            for (call, execution) in tool_calls.into_iter().zip(executions) {
+                conversation.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": execution.output,
+                }));
+            }
+        }
+
+        let _ = event_tx.send(AgentStreamEvent::TextDelta(
+            "\n\n[Reached maximum tool-call rounds for this turn.]".to_string(),
+        ));
+        Ok(())
+    }
+
+    async fn send_openai_request_with_retries(
+        &self,
+        model: &ModelDefinition,
+        endpoint: &str,
+        extra_headers: &BTreeMap<String, String>,
+        body: &Value,
+    ) -> Result<reqwest::Response, String> {
+        let mut refreshed_auth = false;
+        for attempt in 0..=MAX_REQUEST_RETRIES {
+            let resolved_auth = self.resolve_openai_auth(model).await?;
+            let send_result = apply_request_auth_and_headers(
+                self.http.post(endpoint),
+                &resolved_auth.auth,
+                extra_headers,
+            )
+            .json(body)
+            .send()
+            .await;
+            let response = match send_result {
+                Ok(response) => response,
+                Err(error) => {
+                    if attempt < MAX_REQUEST_RETRIES {
+                        tokio::time::sleep(retry_delay(attempt, None)).await;
+                        continue;
+                    }
+                    return Err(format!("OpenAI request failed: {error}"));
+                }
+            };
+            if response.status().is_success() {
+                return Ok(response);
+            }
+            let status = response.status();
+            let retry_after = response
+                .headers()
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok())
+                .map(ToString::to_string);
+            let response_body = response.text().await.unwrap_or_default();
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                && resolved_auth.is_wif
+                && !refreshed_auth
+            {
+                refreshed_auth = true;
+                *self.openai_token.write().await = None;
+                continue;
+            }
+            if is_retryable_status(status) && attempt < MAX_REQUEST_RETRIES {
+                tokio::time::sleep(retry_delay(attempt, retry_after.as_deref())).await;
+                continue;
+            }
+            return Err(format!("OpenAI API returned {status}: {response_body}"));
+        }
+        Err("OpenAI request exhausted retries.".to_string())
+    }
+
+    async fn send_vertex_gemini_request_with_retries(
+        &self,
+        model: &ModelDefinition,
+        endpoint: &str,
+        project: &str,
+        extra_headers: &BTreeMap<String, String>,
+        body: &Value,
+    ) -> Result<reqwest::Response, String> {
+        let mut refreshed_auth = false;
+        for attempt in 0..=MAX_REQUEST_RETRIES {
+            let resolved_auth = self.resolve_vertex_gemini_auth(model).await?;
+            let mut request = apply_request_auth_and_headers(
+                self.http.post(endpoint),
+                &resolved_auth.auth,
+                extra_headers,
+            );
+            if matches!(resolved_auth.auth, RequestAuth::Bearer(_)) {
+                request = request.header("x-goog-user-project", project);
+            }
+            let send_result = request.json(body).send().await;
+            let response = match send_result {
+                Ok(response) => response,
+                Err(error) => {
+                    if attempt < MAX_REQUEST_RETRIES {
+                        tokio::time::sleep(retry_delay(attempt, None)).await;
+                        continue;
+                    }
+                    return Err(format!("Vertex Gemini request failed: {error}"));
+                }
+            };
+            if response.status().is_success() {
+                return Ok(response);
+            }
+            let status = response.status();
+            let retry_after = response
+                .headers()
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok())
+                .map(ToString::to_string);
+            let response_body = response.text().await.unwrap_or_default();
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                && resolved_auth.is_cached_adc
+                && !refreshed_auth
+            {
+                refreshed_auth = true;
+                *self.vertex_token.write().await = None;
+                continue;
+            }
+            if is_retryable_status(status) && attempt < MAX_REQUEST_RETRIES {
+                tokio::time::sleep(retry_delay(attempt, retry_after.as_deref())).await;
+                continue;
+            }
+            return Err(format!("Vertex AI returned {status}: {response_body}"));
+        }
+        Err("Vertex Gemini request exhausted retries.".to_string())
+    }
+
+    async fn send_gemini_api_request_with_retries(
+        &self,
+        model: &ModelDefinition,
+        endpoint: &str,
+        extra_headers: &BTreeMap<String, String>,
+        body: &Value,
+    ) -> Result<reqwest::Response, String> {
+        for attempt in 0..=MAX_REQUEST_RETRIES {
+            let auth = self.resolve_gemini_api_auth(model).await?;
+            let send_result =
+                apply_request_auth_and_headers(self.http.post(endpoint), &auth, extra_headers)
+                    .json(body)
+                    .send()
+                    .await;
+            let response = match send_result {
+                Ok(response) => response,
+                Err(error) => {
+                    if attempt < MAX_REQUEST_RETRIES {
+                        tokio::time::sleep(retry_delay(attempt, None)).await;
+                        continue;
+                    }
+                    return Err(format!("Gemini API request failed: {error}"));
+                }
+            };
+            if response.status().is_success() {
+                return Ok(response);
+            }
+            let status = response.status();
+            let retry_after = response
+                .headers()
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok())
+                .map(ToString::to_string);
+            let response_body = response.text().await.unwrap_or_default();
+            if is_retryable_status(status) && attempt < MAX_REQUEST_RETRIES {
+                tokio::time::sleep(retry_delay(attempt, retry_after.as_deref())).await;
+                continue;
+            }
+            return Err(format!("Gemini API returned {status}: {response_body}"));
+        }
+        Err("Gemini API request exhausted retries.".to_string())
+    }
+
+    async fn send_openai_compatible_request_with_retries(
+        &self,
+        model: &ModelDefinition,
+        endpoint: &str,
+        extra_headers: &BTreeMap<String, String>,
+        body: &Value,
+    ) -> Result<reqwest::Response, String> {
+        for attempt in 0..=MAX_REQUEST_RETRIES {
+            let auth = self.resolve_openai_compatible_auth(model).await?;
+            let send_result =
+                apply_request_auth_and_headers(self.http.post(endpoint), &auth, extra_headers)
+                    .json(body)
+                    .send()
+                    .await;
+            let response = match send_result {
+                Ok(response) => response,
+                Err(error) => {
+                    if attempt < MAX_REQUEST_RETRIES {
+                        tokio::time::sleep(retry_delay(attempt, None)).await;
+                        continue;
+                    }
+                    return Err(format!("OpenAI-compatible request failed: {error}"));
+                }
+            };
+            if response.status().is_success() {
+                return Ok(response);
+            }
+            let status = response.status();
+            let retry_after = response
+                .headers()
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok())
+                .map(ToString::to_string);
+            let response_body = response.text().await.unwrap_or_default();
+            if is_retryable_status(status) && attempt < MAX_REQUEST_RETRIES {
+                tokio::time::sleep(retry_delay(attempt, retry_after.as_deref())).await;
+                continue;
+            }
+            return Err(format!(
+                "OpenAI-compatible API returned {status}: {response_body}"
+            ));
+        }
+        Err("OpenAI-compatible request exhausted retries.".to_string())
+    }
+
+    async fn resolve_anthropic_auth(
+        &self,
+        model: &ModelDefinition,
+    ) -> Result<ResolvedAnthropicAuth, String> {
+        let cfg = &self.config.anthropic;
+        let mode = effective_auth_mode(model.auth_mode, cfg.auth_mode);
+        let header_name = effective_header_name(
+            model.api_key_header.as_deref(),
+            cfg.api_key_header.as_deref(),
+            "x-api-key",
+        );
+        match mode {
+            AuthMode::None => Ok(ResolvedAnthropicAuth {
+                auth: RequestAuth::None,
+                include_oauth_beta: false,
+                is_wif: false,
+            }),
+            AuthMode::Wif => {
+                let token = self.get_anthropic_token().await?;
+                Ok(ResolvedAnthropicAuth {
+                    auth: RequestAuth::Bearer(token),
+                    include_oauth_beta: true,
+                    is_wif: true,
+                })
+            }
+            AuthMode::ApiKey => {
+                let secret = resolve_model_then_provider_secret(
+                    model.api_key.as_deref(),
+                    model.api_key_env.as_deref(),
+                    model.api_key_command.as_deref(),
+                    cfg.api_key.as_deref(),
+                    cfg.api_key_env.as_deref(),
+                    cfg.api_key_command.as_deref(),
+                    &["ANTHROPIC_API_KEY"],
+                )
+                .await?
+                .ok_or_else(|| {
+                    "Anthropic API key not found. Set ANTHROPIC_API_KEY or [wif.anthropic].api_key / api_key_env / api_key_command."
+                        .to_string()
+                })?;
+                Ok(ResolvedAnthropicAuth {
+                    auth: RequestAuth::Header {
+                        name: header_name,
+                        value: secret,
+                    },
+                    include_oauth_beta: false,
+                    is_wif: false,
+                })
+            }
+            AuthMode::Bearer => {
+                let token = resolve_model_then_provider_secret(
+                    model.bearer_token.as_deref(),
+                    model.bearer_token_env.as_deref(),
+                    model.bearer_token_command.as_deref(),
+                    cfg.bearer_token.as_deref(),
+                    cfg.bearer_token_env.as_deref(),
+                    cfg.bearer_token_command.as_deref(),
+                    &["ANTHROPIC_AUTH_TOKEN"],
+                )
+                .await?
+                .ok_or_else(|| {
+                    "Anthropic bearer token not found. Set ANTHROPIC_AUTH_TOKEN or [wif.anthropic].bearer_token / bearer_token_env / bearer_token_command."
+                        .to_string()
+                })?;
+                Ok(ResolvedAnthropicAuth {
+                    auth: RequestAuth::Bearer(token),
+                    include_oauth_beta: true,
+                    is_wif: false,
+                })
+            }
+            AuthMode::Adc => Err(
+                "Auth mode `adc` is for Vertex AI providers; use `vertex_anthropic` instead."
+                    .to_string(),
+            ),
+            AuthMode::Auto => {
+                if model.has_explicit_api_key_source()
+                    && let Some(secret) = resolve_secret_source(
+                        model.api_key.as_deref(),
+                        model.api_key_env.as_deref(),
+                        model.api_key_command.as_deref(),
+                        &[],
+                    )
+                    .await?
+                {
+                    return Ok(ResolvedAnthropicAuth {
+                        auth: RequestAuth::Header {
+                            name: header_name,
+                            value: secret,
+                        },
+                        include_oauth_beta: false,
+                        is_wif: false,
+                    });
+                }
+                if model.has_explicit_bearer_source()
+                    && let Some(token) = resolve_secret_source(
+                        model.bearer_token.as_deref(),
+                        model.bearer_token_env.as_deref(),
+                        model.bearer_token_command.as_deref(),
+                        &[],
+                    )
+                    .await?
+                {
+                    return Ok(ResolvedAnthropicAuth {
+                        auth: RequestAuth::Bearer(token),
+                        include_oauth_beta: true,
+                        is_wif: false,
+                    });
+                }
+                if cfg.has_wif_config() {
+                    let token = self.get_anthropic_token().await?;
+                    return Ok(ResolvedAnthropicAuth {
+                        auth: RequestAuth::Bearer(token),
+                        include_oauth_beta: true,
+                        is_wif: true,
+                    });
+                }
+                if let Some(secret) = resolve_secret_source(
+                    cfg.api_key.as_deref(),
+                    cfg.api_key_env.as_deref(),
+                    cfg.api_key_command.as_deref(),
+                    &["ANTHROPIC_API_KEY"],
+                )
+                .await?
+                {
+                    return Ok(ResolvedAnthropicAuth {
+                        auth: RequestAuth::Header {
+                            name: header_name,
+                            value: secret,
+                        },
+                        include_oauth_beta: false,
+                        is_wif: false,
+                    });
+                }
+                if let Some(token) = resolve_secret_source(
+                    cfg.bearer_token.as_deref(),
+                    cfg.bearer_token_env.as_deref(),
+                    cfg.bearer_token_command.as_deref(),
+                    &["ANTHROPIC_AUTH_TOKEN"],
+                )
+                .await?
+                {
+                    return Ok(ResolvedAnthropicAuth {
+                        auth: RequestAuth::Bearer(token),
+                        include_oauth_beta: true,
+                        is_wif: false,
+                    });
+                }
+                Err(
+                    "Anthropic credentials not configured. Set ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, or configure [wif.anthropic] in ~/.buster/config.toml."
+                        .to_string(),
+                )
+            }
+        }
+    }
+
+    async fn resolve_openai_auth(
+        &self,
+        model: &ModelDefinition,
+    ) -> Result<ResolvedOpenAiAuth, String> {
+        let cfg = &self.config.openai;
+        let mode = effective_auth_mode(model.auth_mode, cfg.auth_mode);
+        let custom_header = model
+            .api_key_header
+            .as_deref()
+            .or(cfg.api_key_header.as_deref())
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(ToString::to_string);
+        let make_api_key_auth = |secret: String| match custom_header.clone() {
+            Some(header_name) => RequestAuth::Header {
+                name: header_name,
+                value: secret,
+            },
+            None => RequestAuth::Bearer(secret),
+        };
+        match mode {
+            AuthMode::None => Ok(ResolvedOpenAiAuth {
+                auth: RequestAuth::None,
+                is_wif: false,
+            }),
+            AuthMode::Wif => {
+                let token = self.get_openai_token().await?;
+                Ok(ResolvedOpenAiAuth {
+                    auth: RequestAuth::Bearer(token),
+                    is_wif: true,
+                })
+            }
+            AuthMode::ApiKey => {
+                let secret = resolve_model_then_provider_secret(
+                    model.api_key.as_deref(),
+                    model.api_key_env.as_deref(),
+                    model.api_key_command.as_deref(),
+                    cfg.api_key.as_deref(),
+                    cfg.api_key_env.as_deref(),
+                    cfg.api_key_command.as_deref(),
+                    &["OPENAI_API_KEY"],
+                )
+                .await?
+                .ok_or_else(|| {
+                    "OpenAI API key not found. Set OPENAI_API_KEY or [wif.openai].api_key / api_key_env / api_key_command."
+                        .to_string()
+                })?;
+                Ok(ResolvedOpenAiAuth {
+                    auth: make_api_key_auth(secret),
+                    is_wif: false,
+                })
+            }
+            AuthMode::Bearer => {
+                let token = resolve_model_then_provider_secret(
+                    model.bearer_token.as_deref(),
+                    model.bearer_token_env.as_deref(),
+                    model.bearer_token_command.as_deref(),
+                    cfg.bearer_token.as_deref(),
+                    cfg.bearer_token_env.as_deref(),
+                    cfg.bearer_token_command.as_deref(),
+                    &["OPENAI_AUTH_TOKEN"],
+                )
+                .await?
+                .ok_or_else(|| {
+                    "OpenAI bearer token not found. Set OPENAI_AUTH_TOKEN or [wif.openai].bearer_token / bearer_token_env / bearer_token_command."
+                        .to_string()
+                })?;
+                Ok(ResolvedOpenAiAuth {
+                    auth: RequestAuth::Bearer(token),
+                    is_wif: false,
+                })
+            }
+            AuthMode::Adc => {
+                Err("Auth mode `adc` is not supported for OpenAI Responses API.".to_string())
+            }
+            AuthMode::Auto => {
+                if model.has_explicit_api_key_source()
+                    && let Some(secret) = resolve_secret_source(
+                        model.api_key.as_deref(),
+                        model.api_key_env.as_deref(),
+                        model.api_key_command.as_deref(),
+                        &[],
+                    )
+                    .await?
+                {
+                    return Ok(ResolvedOpenAiAuth {
+                        auth: make_api_key_auth(secret),
+                        is_wif: false,
+                    });
+                }
+                if model.has_explicit_bearer_source()
+                    && let Some(token) = resolve_secret_source(
+                        model.bearer_token.as_deref(),
+                        model.bearer_token_env.as_deref(),
+                        model.bearer_token_command.as_deref(),
+                        &[],
+                    )
+                    .await?
+                {
+                    return Ok(ResolvedOpenAiAuth {
+                        auth: RequestAuth::Bearer(token),
+                        is_wif: false,
+                    });
+                }
+                if cfg.has_wif_config() {
+                    let token = self.get_openai_token().await?;
+                    return Ok(ResolvedOpenAiAuth {
+                        auth: RequestAuth::Bearer(token),
+                        is_wif: true,
+                    });
+                }
+                if let Some(secret) = resolve_secret_source(
+                    cfg.api_key.as_deref(),
+                    cfg.api_key_env.as_deref(),
+                    cfg.api_key_command.as_deref(),
+                    &["OPENAI_API_KEY"],
+                )
+                .await?
+                {
+                    return Ok(ResolvedOpenAiAuth {
+                        auth: make_api_key_auth(secret),
+                        is_wif: false,
+                    });
+                }
+                if let Some(token) = resolve_secret_source(
+                    cfg.bearer_token.as_deref(),
+                    cfg.bearer_token_env.as_deref(),
+                    cfg.bearer_token_command.as_deref(),
+                    &["OPENAI_AUTH_TOKEN"],
+                )
+                .await?
+                {
+                    return Ok(ResolvedOpenAiAuth {
+                        auth: RequestAuth::Bearer(token),
+                        is_wif: false,
+                    });
+                }
+                Err(
+                    "OpenAI credentials not configured. Set OPENAI_API_KEY, OPENAI_AUTH_TOKEN, or configure [wif.openai] in ~/.buster/config.toml."
+                        .to_string(),
+                )
+            }
+        }
+    }
+
+    async fn resolve_vertex_anthropic_auth(
+        &self,
+        model: &ModelDefinition,
+    ) -> Result<ResolvedVertexAuth, String> {
+        let VertexAnthropicConfig {
+            auth_mode,
+            google_service_account,
+            access_token,
+            access_token_env,
+            access_token_command,
+            api_key,
+            api_key_env,
+            api_key_command,
+            ..
+        } = &self.config.vertex_anthropic;
+        self.resolve_vertex_auth(
+            model,
+            *auth_mode,
+            google_service_account.as_deref(),
+            access_token.as_deref(),
+            access_token_env.as_deref(),
+            access_token_command.as_deref(),
+            api_key.as_deref(),
+            api_key_env.as_deref(),
+            api_key_command.as_deref(),
+        )
+        .await
+    }
+
+    async fn resolve_vertex_gemini_auth(
+        &self,
+        model: &ModelDefinition,
+    ) -> Result<ResolvedVertexAuth, String> {
+        let VertexGeminiConfig {
+            auth_mode,
+            google_service_account,
+            access_token,
+            access_token_env,
+            access_token_command,
+            api_key,
+            api_key_env,
+            api_key_command,
+            ..
+        } = &self.config.vertex_gemini;
+        self.resolve_vertex_auth(
+            model,
+            *auth_mode,
+            google_service_account.as_deref(),
+            access_token.as_deref(),
+            access_token_env.as_deref(),
+            access_token_command.as_deref(),
+            api_key.as_deref(),
+            api_key_env.as_deref(),
+            api_key_command.as_deref(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_vertex_auth(
+        &self,
+        model: &ModelDefinition,
+        provider_mode: AuthMode,
+        google_service_account: Option<&str>,
+        access_token: Option<&str>,
+        access_token_env: Option<&str>,
+        access_token_command: Option<&str>,
+        api_key: Option<&str>,
+        api_key_env: Option<&str>,
+        api_key_command: Option<&str>,
+    ) -> Result<ResolvedVertexAuth, String> {
+        let mode = effective_auth_mode(model.auth_mode, provider_mode);
+        let api_key_header =
+            effective_header_name(model.api_key_header.as_deref(), None, "x-goog-api-key");
+        match mode {
+            AuthMode::None => Ok(ResolvedVertexAuth {
+                auth: RequestAuth::None,
+                is_cached_adc: false,
+            }),
+            AuthMode::ApiKey => {
+                let secret = resolve_model_then_provider_secret(
+                    model.api_key.as_deref(),
+                    model.api_key_env.as_deref(),
+                    model.api_key_command.as_deref(),
+                    api_key,
+                    api_key_env,
+                    api_key_command,
+                    &["VERTEX_API_KEY", "GOOGLE_API_KEY"],
+                )
+                .await?
+                .ok_or_else(|| {
+                    "Vertex API key not found. Set VERTEX_API_KEY, GOOGLE_API_KEY, or api_key in ~/.buster/config.toml."
+                        .to_string()
+                })?;
+                Ok(ResolvedVertexAuth {
+                    auth: RequestAuth::Header {
+                        name: api_key_header,
+                        value: secret,
+                    },
+                    is_cached_adc: false,
+                })
+            }
+            AuthMode::Bearer => {
+                let token = resolve_model_then_provider_secret(
+                    model.bearer_token.as_deref(),
+                    model.bearer_token_env.as_deref(),
+                    model.bearer_token_command.as_deref(),
+                    access_token,
+                    access_token_env,
+                    access_token_command,
+                    &["GOOGLE_OAUTH_ACCESS_TOKEN"],
+                )
+                .await?
+                .ok_or_else(|| {
+                    "Vertex access token not found. Set GOOGLE_OAUTH_ACCESS_TOKEN or access_token / access_token_env / access_token_command."
+                        .to_string()
+                })?;
+                Ok(ResolvedVertexAuth {
+                    auth: RequestAuth::Bearer(token),
+                    is_cached_adc: false,
+                })
+            }
+            AuthMode::Adc | AuthMode::Wif => {
+                let impersonate = google_service_account
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty());
+                if let Some(service_account) = impersonate {
+                    let token = mint_gcp_access_token(&self.http, Some(service_account)).await?;
+                    return Ok(ResolvedVertexAuth {
+                        auth: RequestAuth::Bearer(token),
+                        is_cached_adc: false,
+                    });
+                }
+                let token = self.get_vertex_access_token().await?;
+                Ok(ResolvedVertexAuth {
+                    auth: RequestAuth::Bearer(token),
+                    is_cached_adc: true,
+                })
+            }
+            AuthMode::Auto => {
+                if model.has_explicit_api_key_source()
+                    && let Some(secret) = resolve_secret_source(
+                        model.api_key.as_deref(),
+                        model.api_key_env.as_deref(),
+                        model.api_key_command.as_deref(),
+                        &[],
+                    )
+                    .await?
+                {
+                    return Ok(ResolvedVertexAuth {
+                        auth: RequestAuth::Header {
+                            name: api_key_header,
+                            value: secret,
+                        },
+                        is_cached_adc: false,
+                    });
+                }
+                if model.has_explicit_bearer_source()
+                    && let Some(token) = resolve_secret_source(
+                        model.bearer_token.as_deref(),
+                        model.bearer_token_env.as_deref(),
+                        model.bearer_token_command.as_deref(),
+                        &[],
+                    )
+                    .await?
+                {
+                    return Ok(ResolvedVertexAuth {
+                        auth: RequestAuth::Bearer(token),
+                        is_cached_adc: false,
+                    });
+                }
+                if let Some(secret) =
+                    resolve_secret_source(api_key, api_key_env, api_key_command, &[]).await?
+                {
+                    return Ok(ResolvedVertexAuth {
+                        auth: RequestAuth::Header {
+                            name: api_key_header,
+                            value: secret,
+                        },
+                        is_cached_adc: false,
+                    });
+                }
+                if let Some(token) = resolve_secret_source(
+                    access_token,
+                    access_token_env,
+                    access_token_command,
+                    &["GOOGLE_OAUTH_ACCESS_TOKEN"],
+                )
+                .await?
+                {
+                    return Ok(ResolvedVertexAuth {
+                        auth: RequestAuth::Bearer(token),
+                        is_cached_adc: false,
+                    });
+                }
+                let impersonate = google_service_account
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty());
+                if let Some(service_account) = impersonate {
+                    let token = mint_gcp_access_token(&self.http, Some(service_account)).await?;
+                    return Ok(ResolvedVertexAuth {
+                        auth: RequestAuth::Bearer(token),
+                        is_cached_adc: false,
+                    });
+                }
+                let token = self.get_vertex_access_token().await?;
+                Ok(ResolvedVertexAuth {
+                    auth: RequestAuth::Bearer(token),
+                    is_cached_adc: true,
+                })
+            }
+        }
+    }
+
+    async fn resolve_gemini_api_auth(
+        &self,
+        model: &ModelDefinition,
+    ) -> Result<RequestAuth, String> {
+        let cfg = &self.config.gemini_api;
+        let mode = effective_auth_mode(model.auth_mode, cfg.auth_mode);
+        let header_name = effective_header_name(
+            model.api_key_header.as_deref(),
+            cfg.api_key_header.as_deref(),
+            "x-goog-api-key",
+        );
+        match mode {
+            AuthMode::None => Ok(RequestAuth::None),
+            AuthMode::Bearer => {
+                let token = resolve_model_then_provider_secret(
+                    model.bearer_token.as_deref(),
+                    model.bearer_token_env.as_deref(),
+                    model.bearer_token_command.as_deref(),
+                    cfg.bearer_token.as_deref(),
+                    cfg.bearer_token_env.as_deref(),
+                    cfg.bearer_token_command.as_deref(),
+                    &["GEMINI_AUTH_TOKEN", "GOOGLE_OAUTH_ACCESS_TOKEN"],
+                )
+                .await?
+                .ok_or_else(|| {
+                    "Gemini API bearer token not found. Set GEMINI_AUTH_TOKEN or [wif.gemini_api].bearer_token."
+                        .to_string()
+                })?;
+                Ok(RequestAuth::Bearer(token))
+            }
+            AuthMode::ApiKey => {
+                let secret = resolve_model_then_provider_secret(
+                    model.api_key.as_deref(),
+                    model.api_key_env.as_deref(),
+                    model.api_key_command.as_deref(),
+                    cfg.api_key.as_deref(),
+                    cfg.api_key_env.as_deref(),
+                    cfg.api_key_command.as_deref(),
+                    &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+                )
+                .await?
+                .ok_or_else(|| {
+                    "Gemini API key not found. Set GEMINI_API_KEY, GOOGLE_API_KEY, or [wif.gemini_api].api_key."
+                        .to_string()
+                })?;
+                Ok(RequestAuth::Header {
+                    name: header_name,
+                    value: secret,
+                })
+            }
+            AuthMode::Adc | AuthMode::Wif => Err(
+                "Auth mode `adc`/`wif` is for Vertex AI; use `vertex_gemini` instead.".to_string(),
+            ),
+            AuthMode::Auto => {
+                if model.has_explicit_api_key_source()
+                    && let Some(secret) = resolve_secret_source(
+                        model.api_key.as_deref(),
+                        model.api_key_env.as_deref(),
+                        model.api_key_command.as_deref(),
+                        &[],
+                    )
+                    .await?
+                {
+                    return Ok(RequestAuth::Header {
+                        name: header_name,
+                        value: secret,
+                    });
+                }
+                if model.has_explicit_bearer_source()
+                    && let Some(token) = resolve_secret_source(
+                        model.bearer_token.as_deref(),
+                        model.bearer_token_env.as_deref(),
+                        model.bearer_token_command.as_deref(),
+                        &[],
+                    )
+                    .await?
+                {
+                    return Ok(RequestAuth::Bearer(token));
+                }
+                if let Some(secret) = resolve_secret_source(
+                    cfg.api_key.as_deref(),
+                    cfg.api_key_env.as_deref(),
+                    cfg.api_key_command.as_deref(),
+                    &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+                )
+                .await?
+                {
+                    return Ok(RequestAuth::Header {
+                        name: header_name,
+                        value: secret,
+                    });
+                }
+                if let Some(token) = resolve_secret_source(
+                    cfg.bearer_token.as_deref(),
+                    cfg.bearer_token_env.as_deref(),
+                    cfg.bearer_token_command.as_deref(),
+                    &["GEMINI_AUTH_TOKEN"],
+                )
+                .await?
+                {
+                    return Ok(RequestAuth::Bearer(token));
+                }
+                Err(
+                    "Gemini API credentials not configured. Set GEMINI_API_KEY, GOOGLE_API_KEY, or configure [wif.gemini_api] in ~/.buster/config.toml."
+                        .to_string(),
+                )
+            }
+        }
+    }
+
+    async fn resolve_openai_compatible_auth(
+        &self,
+        model: &ModelDefinition,
+    ) -> Result<RequestAuth, String> {
+        let cfg = &self.config.openai_compatible;
+        let mode = effective_auth_mode(model.auth_mode, cfg.auth_mode);
+        if matches!(mode, AuthMode::None) {
+            return Ok(RequestAuth::None);
+        }
+        let custom_header = model
+            .api_key_header
+            .as_deref()
+            .or(cfg.api_key_header.as_deref())
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(ToString::to_string);
+        let wrap_secret = |secret: String| match custom_header.clone() {
+            Some(header_name) => RequestAuth::Header {
+                name: header_name,
+                value: secret,
+            },
+            None => RequestAuth::Bearer(secret),
+        };
+        if matches!(mode, AuthMode::Bearer) {
+            let token = resolve_model_then_provider_secret(
+                model.bearer_token.as_deref(),
+                model.bearer_token_env.as_deref(),
+                model.bearer_token_command.as_deref(),
+                cfg.bearer_token.as_deref(),
+                cfg.bearer_token_env.as_deref(),
+                cfg.bearer_token_command.as_deref(),
+                &["OPENAI_COMPATIBLE_API_KEY"],
+            )
+            .await?
+            .ok_or_else(|| {
+                "OpenAI-compatible bearer token not found. Set bearer_token / bearer_token_env / bearer_token_command."
+                    .to_string()
+            })?;
+            return Ok(RequestAuth::Bearer(token));
+        }
+        if matches!(mode, AuthMode::ApiKey) {
+            let secret = resolve_model_then_provider_secret(
+                model.api_key.as_deref(),
+                model.api_key_env.as_deref(),
+                model.api_key_command.as_deref(),
+                cfg.api_key.as_deref(),
+                cfg.api_key_env.as_deref(),
+                cfg.api_key_command.as_deref(),
+                &["OPENAI_COMPATIBLE_API_KEY"],
+            )
+            .await?
+            .ok_or_else(|| {
+                "OpenAI-compatible API key not found. Set OPENAI_COMPATIBLE_API_KEY or api_key / api_key_env / api_key_command."
+                    .to_string()
+            })?;
+            return Ok(wrap_secret(secret));
+        }
+        if matches!(mode, AuthMode::Wif | AuthMode::Adc) {
+            return Err(
+                "Auth mode `wif`/`adc` is not supported for `openai_compatible` endpoints."
+                    .to_string(),
+            );
+        }
+        if let Some(secret) = resolve_secret_source(
+            model.api_key.as_deref(),
+            model.api_key_env.as_deref(),
+            model.api_key_command.as_deref(),
+            &[],
+        )
+        .await?
+        {
+            return Ok(wrap_secret(secret));
+        }
+        if let Some(token) = resolve_secret_source(
+            model.bearer_token.as_deref(),
+            model.bearer_token_env.as_deref(),
+            model.bearer_token_command.as_deref(),
+            &[],
+        )
+        .await?
+        {
+            return Ok(RequestAuth::Bearer(token));
+        }
+        if let Some(secret) = resolve_secret_source(
+            cfg.api_key.as_deref(),
+            cfg.api_key_env.as_deref(),
+            cfg.api_key_command.as_deref(),
+            &["OPENAI_COMPATIBLE_API_KEY"],
+        )
+        .await?
+        {
+            return Ok(wrap_secret(secret));
+        }
+        if let Some(token) = resolve_secret_source(
+            cfg.bearer_token.as_deref(),
+            cfg.bearer_token_env.as_deref(),
+            cfg.bearer_token_command.as_deref(),
+            &[],
+        )
+        .await?
+        {
+            return Ok(RequestAuth::Bearer(token));
+        }
+        Ok(RequestAuth::None)
     }
 
     async fn get_anthropic_token(&self) -> Result<String, String> {
@@ -1330,7 +2753,7 @@ impl WifClient {
         {
             return Ok(cached.value.clone());
         }
-        let token = mint_gcp_access_token(&self.http).await?;
+        let token = mint_gcp_access_token(&self.http, None).await?;
         let cached = CachedToken {
             value: token.clone(),
             expires_at: Instant::now() + Duration::from_secs(3000),
@@ -1503,7 +2926,331 @@ async fn mint_google_id_token(
     Ok(token)
 }
 
-async fn mint_gcp_access_token(http: &reqwest::Client) -> Result<String, String> {
+fn effective_auth_mode(model_mode: AuthMode, provider_mode: AuthMode) -> AuthMode {
+    if !model_mode.is_auto() {
+        model_mode
+    } else {
+        provider_mode
+    }
+}
+
+fn effective_base_url<'a>(model_override: Option<&'a str>, provider_default: &'a str) -> &'a str {
+    model_override
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or(provider_default)
+}
+
+fn effective_header_name(
+    model_override: Option<&str>,
+    provider_override: Option<&str>,
+    fallback: &str,
+) -> String {
+    model_override
+        .or(provider_override)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+fn vertex_host(
+    model_base_url: Option<&str>,
+    provider_base_url: Option<&str>,
+    location: &str,
+) -> String {
+    if let Some(custom) = model_base_url
+        .or(provider_base_url)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        return custom.trim_end_matches('/').to_string();
+    }
+    if location == "global" || location.is_empty() {
+        "https://aiplatform.googleapis.com".to_string()
+    } else {
+        format!("https://{location}-aiplatform.googleapis.com")
+    }
+}
+
+fn vertex_gemini_endpoint(
+    host: &str,
+    project: &str,
+    location: &str,
+    model: &str,
+    auth: &RequestAuth,
+    stream: bool,
+) -> Result<String, String> {
+    let suffix = if stream {
+        "streamGenerateContent?alt=sse"
+    } else {
+        "generateContent"
+    };
+    if !project.is_empty() {
+        return Ok(format!(
+            "{host}/v1beta1/projects/{project}/locations/{location}/publishers/google/models/{model}:{suffix}"
+        ));
+    }
+    if matches!(auth, RequestAuth::Header { .. }) {
+        return Ok(format!(
+            "{host}/v1/publishers/google/models/{model}:{suffix}"
+        ));
+    }
+    Err(
+        "Vertex Gemini project is empty. Set [wif.vertex_gemini].project (or use an API key for Vertex Express Mode) in ~/.buster/config.toml."
+            .to_string(),
+    )
+}
+
+fn openai_compatible_chat_endpoint(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.contains("/chat/completions") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/chat/completions")
+    }
+}
+
+fn merge_headers(
+    provider_headers: &BTreeMap<String, String>,
+    model_headers: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut merged = provider_headers.clone();
+    for (key, value) in model_headers {
+        merged.insert(key.clone(), value.clone());
+    }
+    merged
+}
+
+fn openai_headers(config: &OpenAiWifConfig, model: &ModelDefinition) -> BTreeMap<String, String> {
+    let mut headers = config.extra_headers.clone();
+    if has_non_empty(&config.organization)
+        && let Some(organization) = config.organization.as_deref()
+    {
+        headers.insert(
+            "OpenAI-Organization".to_string(),
+            organization.trim().to_string(),
+        );
+    }
+    if has_non_empty(&config.project)
+        && let Some(project) = config.project.as_deref()
+    {
+        headers.insert("OpenAI-Project".to_string(), project.trim().to_string());
+    }
+    for (key, value) in &model.extra_headers {
+        headers.insert(key.clone(), value.clone());
+    }
+    headers
+}
+
+fn apply_request_auth_and_headers(
+    mut request: reqwest::RequestBuilder,
+    auth: &RequestAuth,
+    extra_headers: &BTreeMap<String, String>,
+) -> reqwest::RequestBuilder {
+    request = match auth {
+        RequestAuth::None => request,
+        RequestAuth::Bearer(token) => request.header("authorization", format!("Bearer {token}")),
+        RequestAuth::Header { name, value } => request.header(name.as_str(), value.as_str()),
+    };
+    for (header_name, header_value) in extra_headers {
+        if !header_name.trim().is_empty() {
+            request = request.header(header_name.as_str(), header_value.as_str());
+        }
+    }
+    request
+}
+
+fn build_anthropic_request(
+    http: &reqwest::Client,
+    endpoint: &str,
+    resolved_auth: &ResolvedAnthropicAuth,
+    extra_headers: &BTreeMap<String, String>,
+) -> reqwest::RequestBuilder {
+    let mut merged = extra_headers.clone();
+    let existing_beta_key = merged
+        .keys()
+        .find(|key| key.eq_ignore_ascii_case("anthropic-beta"))
+        .cloned();
+    if resolved_auth.include_oauth_beta {
+        match existing_beta_key {
+            Some(beta_key) => {
+                let current = merged.get(&beta_key).cloned().unwrap_or_default();
+                if !current.contains(ANTHROPIC_OAUTH_BETA) {
+                    let combined = if current.trim().is_empty() {
+                        ANTHROPIC_OAUTH_BETA.to_string()
+                    } else {
+                        format!("{ANTHROPIC_OAUTH_BETA},{current}")
+                    };
+                    merged.insert(beta_key, combined);
+                }
+            }
+            None => {
+                merged.insert(
+                    "anthropic-beta".to_string(),
+                    ANTHROPIC_OAUTH_BETA.to_string(),
+                );
+            }
+        }
+    }
+    if !merged
+        .keys()
+        .any(|key| key.eq_ignore_ascii_case("anthropic-version"))
+    {
+        merged.insert(
+            "anthropic-version".to_string(),
+            ANTHROPIC_VERSION.to_string(),
+        );
+    }
+    let request = http.post(endpoint);
+    apply_request_auth_and_headers(request, &resolved_auth.auth, &merged)
+}
+
+fn gemini_api_thinking_config(model: &str, effort: ReasoningEffort) -> Option<Value> {
+    let normalized = model.to_lowercase();
+    if normalized.contains("2.5") || normalized.contains("2-5") {
+        return Some(json!({ "includeThoughts": true }));
+    }
+    if normalized.contains("gemini-3") || normalized.contains("gemini-4") {
+        let thinking_level = match effort {
+            ReasoningEffort::Low => "LOW",
+            ReasoningEffort::Medium => "MEDIUM",
+            ReasoningEffort::High => "HIGH",
+        };
+        return Some(json!({
+            "thinkingLevel": thinking_level,
+            "includeThoughts": true,
+        }));
+    }
+    None
+}
+
+fn resolve_static_secret_with_env<Lookup>(
+    direct: Option<&str>,
+    env_name: Option<&str>,
+    fallback_envs: &[&str],
+    mut lookup_env: Lookup,
+) -> Option<String>
+where
+    Lookup: FnMut(&str) -> Option<String>,
+{
+    if let Some(value) = direct.map(str::trim).filter(|text| !text.is_empty()) {
+        return Some(value.to_string());
+    }
+    if let Some(var_name) = env_name.map(str::trim).filter(|text| !text.is_empty())
+        && let Some(value) = lookup_env(var_name)
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
+    {
+        return Some(value);
+    }
+    for fallback in fallback_envs {
+        if let Some(value) = lookup_env(fallback)
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
+        {
+            return Some(value);
+        }
+    }
+    None
+}
+
+async fn run_secret_command(command: &str) -> Result<String, String> {
+    let output = Command::new("sh")
+        .args(["-c", command])
+        .output()
+        .await
+        .map_err(|error| format!("failed running credential command `{command}`: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(format!(
+            "credential command `{command}` exited with {}: {stderr}",
+            output.status
+        ));
+    }
+    let secret = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if secret.is_empty() {
+        return Err(format!(
+            "credential command `{command}` returned empty output"
+        ));
+    }
+    Ok(secret)
+}
+
+async fn resolve_secret_source(
+    direct: Option<&str>,
+    env_name: Option<&str>,
+    command: Option<&str>,
+    fallback_envs: &[&str],
+) -> Result<Option<String>, String> {
+    if let Some(secret) =
+        resolve_static_secret_with_env(direct, env_name, &[], |name| std::env::var(name).ok())
+    {
+        return Ok(Some(secret));
+    }
+    if let Some(cmd) = command.map(str::trim).filter(|text| !text.is_empty()) {
+        let secret = run_secret_command(cmd).await?;
+        return Ok(Some(secret));
+    }
+    Ok(resolve_static_secret_with_env(
+        None,
+        None,
+        fallback_envs,
+        |name| std::env::var(name).ok(),
+    ))
+}
+
+async fn resolve_model_then_provider_secret(
+    model_direct: Option<&str>,
+    model_env: Option<&str>,
+    model_command: Option<&str>,
+    provider_direct: Option<&str>,
+    provider_env: Option<&str>,
+    provider_command: Option<&str>,
+    fallback_envs: &[&str],
+) -> Result<Option<String>, String> {
+    if let Some(secret) = resolve_secret_source(model_direct, model_env, model_command, &[]).await?
+    {
+        return Ok(Some(secret));
+    }
+    resolve_secret_source(
+        provider_direct,
+        provider_env,
+        provider_command,
+        fallback_envs,
+    )
+    .await
+}
+
+async fn mint_gcp_access_token(
+    http: &reqwest::Client,
+    impersonate_service_account: Option<&str>,
+) -> Result<String, String> {
+    if let Some(service_account) = impersonate_service_account
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        let output = Command::new("gcloud")
+            .args([
+                "auth",
+                "print-access-token",
+                &format!("--impersonate-service-account={service_account}"),
+            ])
+            .output()
+            .await
+            .map_err(|error| format!("failed invoking gcloud for Vertex access token: {error}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(format!(
+                "gcloud print-access-token failed for {service_account}: {stderr}"
+            ));
+        }
+        let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if token.is_empty() {
+            return Err("gcloud returned an empty access token".to_string());
+        }
+        return Ok(token);
+    }
     if let Ok(output) = Command::new("gcloud")
         .args(["auth", "application-default", "print-access-token"])
         .output()
@@ -1547,21 +3294,20 @@ async fn resolve_round_prompt_and_tools(
     Vec<crate::daemon::tools::ToolSpec>,
 ) {
     let allow_subagents = tool_context.subagent_host.is_some();
-    let (phase, live_spec, subagent_templates, repo_rules_summary) = if let Some(host) =
-        tool_context.subagent_host.as_ref()
-    {
-        let (phase, live_spec) = host.project_phase_and_spec().await;
-        let templates = host.subagent_templates().await;
-        let pipeline = host.project_pipeline().await;
-        (phase, live_spec, templates, pipeline.repo_rules_summary)
-    } else {
-        (
-            ProjectPhase::Executing,
-            fallback_spec.cloned(),
-            Vec::new(),
-            None,
-        )
-    };
+    let (phase, live_spec, subagent_templates, repo_rules_summary) =
+        if let Some(host) = tool_context.subagent_host.as_ref() {
+            let (phase, live_spec) = host.project_phase_and_spec().await;
+            let templates = host.subagent_templates().await;
+            let pipeline = host.project_pipeline().await;
+            (phase, live_spec, templates, pipeline.repo_rules_summary)
+        } else {
+            (
+                ProjectPhase::Executing,
+                fallback_spec.cloned(),
+                Vec::new(),
+                None,
+            )
+        };
     let effective_spec = live_spec.as_ref().or(fallback_spec);
     let system_prompt = build_system_prompt(
         &tool_context.cwd,
@@ -1588,16 +3334,19 @@ fn batch_raised_blocker(
     calls: &[PlannedToolCall],
     executions: &[crate::daemon::tools::ToolExecutionResult],
 ) -> bool {
-    calls.iter().zip(executions.iter()).any(|(call, execution)| {
-        if execution.is_error {
-            return false;
-        }
-        call.name == "project_raise_blocker"
-            || (call.name == "project_run_review"
-                && execution.output.contains("awaiting_user_approval"))
-            || (call.name == "project_prepare_pr_stack"
-                && execution.output.contains("awaiting_publish_approval"))
-    })
+    calls
+        .iter()
+        .zip(executions.iter())
+        .any(|(call, execution)| {
+            if execution.is_error {
+                return false;
+            }
+            call.name == "project_raise_blocker"
+                || (call.name == "project_run_review"
+                    && execution.output.contains("awaiting_user_approval"))
+                || (call.name == "project_prepare_pr_stack"
+                    && execution.output.contains("awaiting_publish_approval"))
+        })
 }
 
 enum PlainTextExitAction {
@@ -1741,8 +3490,8 @@ async fn enforce_orchestrator_exit_gate(
             }
         ),
         reason: fallback_reason,
-        action_required: "Provide instructions or confirm how to proceed with the remaining tickets."
-            .to_string(),
+        action_required:
+            "Provide instructions or confirm how to proceed with the remaining tickets.".to_string(),
         questions: Vec::new(),
         options: vec!["Continue unblocked tickets now".to_string()],
         ticket_id: open_tickets.first().map(|ticket| ticket.identifier.clone()),
@@ -1952,8 +3701,7 @@ async fn consume_anthropic_sse(
                                 Some("input_json_delta") => {
                                     if let Some(slot) = active_slot
                                         && let Some(AnthropicBlockBuilder::ToolUse {
-                                            raw_json,
-                                            ..
+                                            raw_json, ..
                                         }) = blocks.get_mut(slot)
                                         && let Some(partial) =
                                             delta.get("partial_json").and_then(Value::as_str)
@@ -2249,6 +3997,175 @@ async fn consume_vertex_sse(
     Ok((model_parts, tool_calls))
 }
 
+#[derive(Default)]
+struct OpenAiCompatToolCallAccumulator {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+#[derive(Default)]
+struct OpenAiCompatSseState {
+    full_text: String,
+    tool_calls: BTreeMap<usize, OpenAiCompatToolCallAccumulator>,
+}
+
+fn apply_openai_compat_sse_chunk(
+    payload: &str,
+    state: &mut OpenAiCompatSseState,
+    event_tx: &mpsc::UnboundedSender<AgentStreamEvent>,
+) -> Result<(), String> {
+    let Ok(json_value) = serde_json::from_str::<Value>(payload) else {
+        return Ok(());
+    };
+    if let Some(error_obj) = json_value.get("error") {
+        let message = error_obj
+            .get("message")
+            .and_then(Value::as_str)
+            .or_else(|| error_obj.as_str())
+            .unwrap_or("OpenAI-compatible stream returned an error");
+        return Err(format!("OpenAI-compatible stream error: {message}"));
+    }
+    let Some(delta) = json_value
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+        .and_then(|choice| choice.get("delta"))
+    else {
+        return Ok(());
+    };
+    if let Some(reasoning) = delta
+        .get("reasoning_content")
+        .or_else(|| delta.get("reasoning"))
+        .and_then(Value::as_str)
+        && !reasoning.is_empty()
+    {
+        let _ = event_tx.send(AgentStreamEvent::ThinkingDelta(reasoning.to_string()));
+    }
+    if let Some(content) = delta.get("content").and_then(Value::as_str)
+        && !content.is_empty()
+    {
+        state.full_text.push_str(content);
+        let _ = event_tx.send(AgentStreamEvent::TextDelta(content.to_string()));
+    }
+    if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+        for (fallback_index, call_delta) in calls.iter().enumerate() {
+            let slot_index = call_delta
+                .get("index")
+                .and_then(Value::as_u64)
+                .map(|value| value as usize)
+                .unwrap_or(fallback_index);
+            let entry = state.tool_calls.entry(slot_index).or_default();
+            if let Some(id) = call_delta.get("id").and_then(Value::as_str)
+                && !id.is_empty()
+            {
+                entry.id = id.to_string();
+            }
+            if let Some(function_obj) = call_delta.get("function") {
+                if let Some(name) = function_obj.get("name").and_then(Value::as_str)
+                    && !name.is_empty()
+                {
+                    entry.name.push_str(name);
+                }
+                if let Some(args_fragment) = function_obj.get("arguments").and_then(Value::as_str) {
+                    entry.arguments.push_str(args_fragment);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn finalize_openai_compat_tool_calls(
+    accumulated: BTreeMap<usize, OpenAiCompatToolCallAccumulator>,
+) -> Vec<PlannedToolCall> {
+    accumulated
+        .into_values()
+        .filter(|entry| !entry.name.trim().is_empty())
+        .map(|entry| {
+            let call_id = if entry.id.trim().is_empty() {
+                format!("compat-call-{}", uuid::Uuid::new_v4())
+            } else {
+                entry.id
+            };
+            let trimmed_args = entry.arguments.trim();
+            let (args, parse_error) = if trimmed_args.is_empty() {
+                (json!({}), None)
+            } else {
+                match serde_json::from_str::<Value>(trimmed_args) {
+                    Ok(parsed) => (parsed, None),
+                    Err(error) => (
+                        json!({}),
+                        Some(format!("invalid tool arguments JSON: {error}")),
+                    ),
+                }
+            };
+            PlannedToolCall {
+                id: call_id,
+                name: entry.name,
+                args,
+                parse_error,
+            }
+        })
+        .collect()
+}
+
+async fn consume_openai_compatible_sse(
+    response: reqwest::Response,
+    event_tx: &mpsc::UnboundedSender<AgentStreamEvent>,
+) -> Result<(String, Vec<PlannedToolCall>), String> {
+    let mut stream = response.bytes_stream();
+    let mut buffer = String::new();
+    let mut state = OpenAiCompatSseState::default();
+
+    while let Some(chunk_result) = stream.next().await {
+        let bytes = chunk_result.map_err(|error| format!("stream read error: {error}"))?;
+        buffer.push_str(&String::from_utf8_lossy(&bytes));
+
+        while let Some(newline_index) = buffer.find('\n') {
+            let line = buffer[..newline_index].trim().to_string();
+            buffer.drain(..=newline_index);
+            if let Some(data) = line.strip_prefix("data:") {
+                let payload = data.trim();
+                if payload.is_empty() || payload == "[DONE]" {
+                    continue;
+                }
+                apply_openai_compat_sse_chunk(payload, &mut state, event_tx)?;
+            }
+        }
+    }
+
+    Ok((
+        state.full_text,
+        finalize_openai_compat_tool_calls(state.tool_calls),
+    ))
+}
+
+fn extract_openai_compat_message_text(parsed: &Value) -> String {
+    let Some(content) = parsed
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+        .and_then(|choice| choice.get("message"))
+        .and_then(|message| message.get("content"))
+    else {
+        return String::new();
+    };
+    if let Some(text) = content.as_str() {
+        return text.to_string();
+    }
+    if let Some(parts) = content.as_array() {
+        let mut combined = String::new();
+        for part in parts {
+            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                combined.push_str(text);
+            }
+        }
+        return combined;
+    }
+    String::new()
+}
+
 #[cfg(test)]
 fn parse_anthropic_sse_delta(payload: &str) -> Option<String> {
     let json: Value = serde_json::from_str(payload).ok()?;
@@ -2329,10 +4246,8 @@ mod tests {
             workspace_id: "wrkspc_example".to_string(),
             ..AnthropicWifConfig::default()
         };
-        let anthropic_payload = build_anthropic_exchange_request(
-            &anthropic_cfg,
-            "jwt-assertion".to_string(),
-        );
+        let anthropic_payload =
+            build_anthropic_exchange_request(&anthropic_cfg, "jwt-assertion".to_string());
         let anthropic_json = serde_json::to_value(anthropic_payload).unwrap();
         assert_eq!(
             anthropic_json["grant_type"],
@@ -2346,10 +4261,7 @@ mod tests {
             service_account_id: "user-example".to_string(),
             ..OpenAiWifConfig::default()
         };
-        let openai_payload = build_openai_exchange_request(
-            &openai_cfg,
-            "jwt-subject".to_string(),
-        );
+        let openai_payload = build_openai_exchange_request(&openai_cfg, "jwt-subject".to_string());
         let openai_json = serde_json::to_value(openai_payload).unwrap();
         assert_eq!(
             openai_json["grant_type"],
@@ -2498,9 +4410,7 @@ mod tests {
             Box::pin(async { Ok("ok".to_string()) })
         }
 
-        fn publish_pr_stack(
-            &self,
-        ) -> crate::daemon::tools::BoxFuture<'_, Result<String, String>> {
+        fn publish_pr_stack(&self) -> crate::daemon::tools::BoxFuture<'_, Result<String, String>> {
             Box::pin(async { Ok("ok".to_string()) })
         }
 
@@ -2530,10 +4440,8 @@ mod tests {
 
     #[tokio::test]
     async fn exit_gate_nudges_and_auto_blocks_when_open_tickets_remain() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "buster-exit-gate-test-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let temp_dir =
+            std::env::temp_dir().join(format!("buster-exit-gate-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&temp_dir).unwrap();
         let host = std::sync::Arc::new(RecordingBlockerHost {
             raised: tokio::sync::Mutex::new(Vec::new()),
@@ -2629,5 +4537,220 @@ mod tests {
         assert_eq!(raised[0].ticket_id.as_deref(), Some("BUS-1"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn resolves_static_secrets_in_expected_precedence_order() {
+        let resolved_direct = resolve_static_secret_with_env(
+            Some("sk-direct"),
+            Some("CUSTOM_ENV"),
+            &["FALLBACK_ENV"],
+            |name| match name {
+                "CUSTOM_ENV" => Some("sk-custom".to_string()),
+                "FALLBACK_ENV" => Some("sk-fallback".to_string()),
+                _ => None,
+            },
+        );
+        assert_eq!(resolved_direct.as_deref(), Some("sk-direct"));
+
+        let resolved_custom_env = resolve_static_secret_with_env(
+            Some("   "),
+            Some("CUSTOM_ENV"),
+            &["FALLBACK_ENV"],
+            |name| match name {
+                "CUSTOM_ENV" => Some("sk-custom".to_string()),
+                "FALLBACK_ENV" => Some("sk-fallback".to_string()),
+                _ => None,
+            },
+        );
+        assert_eq!(resolved_custom_env.as_deref(), Some("sk-custom"));
+
+        let resolved_fallback =
+            resolve_static_secret_with_env(None, Some("MISSING_ENV"), &["FALLBACK_ENV"], |name| {
+                match name {
+                    "FALLBACK_ENV" => Some("sk-fallback".to_string()),
+                    _ => None,
+                }
+            });
+        assert_eq!(resolved_fallback.as_deref(), Some("sk-fallback"));
+    }
+
+    #[tokio::test]
+    async fn resolves_provider_auth_modes_and_per_model_overrides() {
+        let mut wif_config = WifConfig::default();
+        wif_config.anthropic.api_key = Some("sk-ant-provider".to_string());
+        wif_config.openai.api_key = Some("sk-openai-provider".to_string());
+        wif_config.gemini_api.api_key = Some("gemini-key-123".to_string());
+        let client = WifClient::new(wif_config);
+
+        let anthropic_model = ModelDefinition::simple(
+            "claude",
+            "Claude",
+            WifProviderKind::Anthropic,
+            "claude-sonnet-4-6",
+        );
+        let anthropic_auth = client
+            .resolve_anthropic_auth(&anthropic_model)
+            .await
+            .unwrap();
+        assert_eq!(
+            anthropic_auth,
+            ResolvedAnthropicAuth {
+                auth: RequestAuth::Header {
+                    name: "x-api-key".to_string(),
+                    value: "sk-ant-provider".to_string(),
+                },
+                include_oauth_beta: false,
+                is_wif: false,
+            }
+        );
+
+        let mut bearer_model = anthropic_model.clone();
+        bearer_model.bearer_token = Some("oauth-token-xyz".to_string());
+        let bearer_auth = client.resolve_anthropic_auth(&bearer_model).await.unwrap();
+        assert_eq!(
+            bearer_auth,
+            ResolvedAnthropicAuth {
+                auth: RequestAuth::Bearer("oauth-token-xyz".to_string()),
+                include_oauth_beta: true,
+                is_wif: false,
+            }
+        );
+
+        let mut azure_openai_model =
+            ModelDefinition::simple("gpt", "GPT", WifProviderKind::OpenAi, "gpt-5.4");
+        azure_openai_model.api_key_header = Some("api-key".to_string());
+        let openai_auth = client
+            .resolve_openai_auth(&azure_openai_model)
+            .await
+            .unwrap();
+        assert_eq!(
+            openai_auth,
+            ResolvedOpenAiAuth {
+                auth: RequestAuth::Header {
+                    name: "api-key".to_string(),
+                    value: "sk-openai-provider".to_string(),
+                },
+                is_wif: false,
+            }
+        );
+
+        let gemini_model = ModelDefinition::simple(
+            "gemini",
+            "Gemini",
+            WifProviderKind::GeminiApi,
+            "gemini-2.5-pro",
+        );
+        let gemini_auth = client.resolve_gemini_api_auth(&gemini_model).await.unwrap();
+        assert_eq!(
+            gemini_auth,
+            RequestAuth::Header {
+                name: "x-goog-api-key".to_string(),
+                value: "gemini-key-123".to_string(),
+            }
+        );
+
+        let local_ollama_model = ModelDefinition::simple(
+            "llama",
+            "Llama",
+            WifProviderKind::OpenAiCompatible,
+            "llama3.3",
+        );
+        let mut no_auth_model = local_ollama_model.clone();
+        no_auth_model.auth_mode = AuthMode::None;
+        let ollama_auth = client
+            .resolve_openai_compatible_auth(&no_auth_model)
+            .await
+            .unwrap();
+        assert_eq!(ollama_auth, RequestAuth::None);
+
+        assert_eq!(
+            vertex_gemini_endpoint(
+                "https://aiplatform.googleapis.com",
+                "",
+                "global",
+                "gemini-2.5-pro",
+                &RequestAuth::Header {
+                    name: "x-goog-api-key".to_string(),
+                    value: "key".to_string(),
+                },
+                false
+            )
+            .unwrap(),
+            "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-pro:generateContent"
+        );
+
+        let mut command_model = local_ollama_model.clone();
+        command_model.api_key_command = Some("printf 'sk-from-cmd'".to_string());
+        let command_auth = client
+            .resolve_openai_compatible_auth(&command_model)
+            .await
+            .unwrap();
+        assert_eq!(command_auth, RequestAuth::Bearer("sk-from-cmd".to_string()));
+    }
+
+    #[test]
+    fn parses_openai_compatible_sse_text_reasoning_and_tool_calls() {
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let mut state = OpenAiCompatSseState::default();
+
+        apply_openai_compat_sse_chunk(
+            r#"{"choices":[{"delta":{"reasoning_content":"Checking files..."}}]}"#,
+            &mut state,
+            &event_tx,
+        )
+        .unwrap();
+        apply_openai_compat_sse_chunk(
+            r#"{"choices":[{"delta":{"content":"Working on it"}}]}"#,
+            &mut state,
+            &event_tx,
+        )
+        .unwrap();
+        apply_openai_compat_sse_chunk(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read_file","arguments":"{\"path\":"}}]}}]}"#,
+            &mut state,
+            &event_tx,
+        )
+        .unwrap();
+        apply_openai_compat_sse_chunk(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"src/main.rs\"}"}}]}}]}"#,
+            &mut state,
+            &event_tx,
+        )
+        .unwrap();
+
+        assert_eq!(state.full_text, "Working on it");
+        let calls = finalize_openai_compat_tool_calls(state.tool_calls);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "call_1");
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].args["path"], "src/main.rs");
+        assert!(calls[0].parse_error.is_none());
+
+        let mut saw_thinking = false;
+        let mut saw_text = false;
+        while let Ok(event) = event_rx.try_recv() {
+            match event {
+                AgentStreamEvent::ThinkingDelta(text) if text == "Checking files..." => {
+                    saw_thinking = true;
+                }
+                AgentStreamEvent::TextDelta(text) if text == "Working on it" => {
+                    saw_text = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_thinking);
+        assert!(saw_text);
+        assert_eq!(
+            openai_compatible_chat_endpoint("https://openrouter.ai/api/v1/"),
+            "https://openrouter.ai/api/v1/chat/completions"
+        );
+        assert_eq!(
+            openai_compatible_chat_endpoint(
+                "https://example.openai.azure.com/openai/deployments/gpt/chat/completions?api-version=2024-10-21"
+            ),
+            "https://example.openai.azure.com/openai/deployments/gpt/chat/completions?api-version=2024-10-21"
+        );
     }
 }

@@ -35,8 +35,8 @@ use crate::daemon::tools::{BoxFuture, SubagentHost};
 use crate::daemon::wif::{AgentStreamEvent, WifClient};
 use crate::protocol::{
     AuthenticatedPeer, BrainNoteResponse, BrainViewData, CreateSubagentRequest,
-    CreateTicketRequest, GithubViewData, HealthResponse, ResolveProjectBlockerRequest,
-    ServerEvent, SetProjectArchivedRequest, SetProjectGroupRequest, SetProjectPhaseRequest,
+    CreateTicketRequest, GithubViewData, HealthResponse, ResolveProjectBlockerRequest, ServerEvent,
+    SetProjectArchivedRequest, SetProjectGroupRequest, SetProjectPhaseRequest,
     SubagentModificationSuggestion, SubagentPerformanceStat, SubagentReviewData,
     SubmitPromptRequest, SubmitPromptResponse, TailscaleStatus, TicketsViewData,
     UpdateSettingsRequest, UpdateTicketRequest, WorkspaceSnapshot,
@@ -98,11 +98,8 @@ impl DaemonRuntime {
                 ),
             };
 
-        let authorizer = TailscaleAuthorizer::new(
-            tailscale_status.allowed_logins.clone(),
-            local_token,
-            whois,
-        );
+        let authorizer =
+            TailscaleAuthorizer::new(tailscale_status.allowed_logins.clone(), local_token, whois);
         let wif_client = Arc::new(WifClient::new(config.wif.clone()));
         let (events_tx, _) = broadcast::channel(128);
 
@@ -205,7 +202,10 @@ pub fn build_router(runtime: Arc<DaemonRuntime>) -> Router {
             "/api/v1/projects/{project_id}",
             axum::routing::delete(handle_delete_project),
         )
-        .route("/api/v1/projects/{project_id}/select", post(handle_select_project))
+        .route(
+            "/api/v1/projects/{project_id}/select",
+            post(handle_select_project),
+        )
         .route(
             "/api/v1/projects/{project_id}/group",
             patch(handle_set_project_group),
@@ -263,11 +263,16 @@ pub fn build_router(runtime: Arc<DaemonRuntime>) -> Router {
             patch(handle_update_ticket).delete(handle_delete_ticket),
         )
         .route("/api/v1/views/brain", get(handle_brain_view))
-        .route("/api/v1/views/brain/memory/{memory_id}", get(handle_brain_memory))
+        .route(
+            "/api/v1/views/brain/memory/{memory_id}",
+            get(handle_brain_memory),
+        )
         .with_state(runtime)
 }
 
-pub async fn bind_listeners(runtime: &Arc<DaemonRuntime>) -> Result<Vec<(SocketAddr, TcpListener)>> {
+pub async fn bind_listeners(
+    runtime: &Arc<DaemonRuntime>,
+) -> Result<Vec<(SocketAddr, TcpListener)>> {
     let port = runtime.config.port;
     let loopback_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let loopback_listener = TcpListener::bind(loopback_addr)
@@ -624,7 +629,11 @@ async fn handle_resolve_project_blocker(
             .map(|project| project.phase)
             .unwrap_or(ProjectPhase::Executing);
         let pipeline = workspace.project_pipeline(&project_id);
-        (workspace.clear_project_blocker(&project_id), phase, pipeline)
+        (
+            workspace.clear_project_blocker(&project_id),
+            phase,
+            pipeline,
+        )
     };
     let lowered_resolution = resolution.to_lowercase();
     if phase == ProjectPhase::Reviewing && pipeline.review_passed {
@@ -792,8 +801,13 @@ async fn handle_delete_project(
     if let Some((repo_root, worktree_path, branch_name)) = worktree_cleanup {
         let data_dir = runtime.data_dir.clone();
         tokio::spawn(async move {
-            worktree::remove_worktree(&data_dir, &repo_root, &worktree_path, branch_name.as_deref())
-                .await;
+            worktree::remove_worktree(
+                &data_dir,
+                &repo_root,
+                &worktree_path,
+                branch_name.as_deref(),
+            )
+            .await;
         });
     }
     Ok(Json(runtime.persist_and_broadcast().await))
@@ -957,8 +971,7 @@ async fn handle_review_subagents(
     let raw_reply = runtime
         .wif_client
         .complete_single_turn_text(
-            reviewer_model.provider,
-            &reviewer_model.model,
+            &reviewer_model,
             system_prompt,
             &serde_json::to_string_pretty(&user_payload).unwrap_or_default(),
         )
@@ -1248,7 +1261,13 @@ async fn start_prompt_turn(
                 .projects
                 .iter()
                 .find(|item| item.id == project_id)
-                .map(|project| (project.repo_id.clone(), project.path.clone(), project.name.clone()))
+                .map(|project| {
+                    (
+                        project.repo_id.clone(),
+                        project.path.clone(),
+                        project.name.clone(),
+                    )
+                })
         } else {
             None
         };
@@ -1301,7 +1320,8 @@ async fn start_prompt_turn(
         } else {
             (project.messages[..message_index].to_vec(), None, None)
         };
-        let effective_model_id = model_override.unwrap_or_else(|| workspace.active_model_id.clone());
+        let effective_model_id =
+            model_override.unwrap_or_else(|| workspace.active_model_id.clone());
         let model_definition = runtime.find_model(&effective_model_id);
         let subagent_host: Option<Arc<dyn SubagentHost>> = if subagent_id.is_none() {
             Some(Arc::new(DaemonSubagentHost {
@@ -1480,7 +1500,11 @@ struct DaemonSubagentHost {
 }
 
 impl DaemonSubagentHost {
-    async fn run_subagent_turn(&self, subagent_id: String, prompt: String) -> Result<String, String> {
+    async fn run_subagent_turn(
+        &self,
+        subagent_id: String,
+        prompt: String,
+    ) -> Result<String, String> {
         let (message_index, run_context) = {
             let mut workspace = self.runtime.workspace.write().await;
             let message_index = workspace
@@ -1550,13 +1574,8 @@ impl SubagentHost for DaemonSubagentHost {
         Box::pin(async move {
             let created = {
                 let mut workspace = self.runtime.workspace.write().await;
-                let created = workspace.create_subagent(
-                    &self.project_id,
-                    &name,
-                    kind,
-                    role_prompt,
-                    model_id,
-                );
+                let created =
+                    workspace.create_subagent(&self.project_id, &name, kind, role_prompt, model_id);
                 if let Some(sub) = created.as_ref() {
                     workspace.set_subagent_template(&self.project_id, &sub.id, template_id);
                 }
@@ -1589,9 +1608,10 @@ impl SubagentHost for DaemonSubagentHost {
                     .iter()
                     .find(|item| item.id == self.project_id)
                     .and_then(|project| {
-                        project.subagents.iter().find(|sub| {
-                            sub.id == needle || sub.name.eq_ignore_ascii_case(needle)
-                        })
+                        project
+                            .subagents
+                            .iter()
+                            .find(|sub| sub.id == needle || sub.name.eq_ignore_ascii_case(needle))
                     })
                     .map(|sub| sub.id.clone())
             }
@@ -1679,11 +1699,7 @@ impl SubagentHost for DaemonSubagentHost {
         })
     }
 
-    fn record_ticket_evidence(
-        &self,
-        ticket_id: String,
-        worker_id: String,
-    ) -> BoxFuture<'_, ()> {
+    fn record_ticket_evidence(&self, ticket_id: String, worker_id: String) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             {
                 let mut workspace = self.runtime.workspace.write().await;
@@ -2020,7 +2036,9 @@ impl SubagentHost for DaemonSubagentHost {
                 id: uuid::Uuid::new_v4().to_string(),
                 title: "Publish draft PR stack to GitHub?".to_string(),
                 reason,
-                action_required: "Approve to push verified branches and open linked draft PRs on GitHub.".to_string(),
+                action_required:
+                    "Approve to push verified branches and open linked draft PRs on GitHub."
+                        .to_string(),
                 questions: Vec::new(),
                 options: vec![
                     "Publish draft PR stack to GitHub".to_string(),
