@@ -9,27 +9,27 @@ impl Theme {
     pub const COMPOSER_MAX_WIDTH: Pixels = px(700.0);
 
     pub fn workspace_bg() -> Hsla {
-        rgb(0x141414).into()
+        rgb(0x121212).into()
     }
 
     pub fn sidebar_bg() -> Hsla {
-        rgb(0x1b1b1b).into()
+        rgb(0x171717).into()
     }
 
     pub fn right_panel_bg() -> Hsla {
-        rgb(0x181818).into()
+        rgb(0x161616).into()
     }
 
     pub fn divider() -> Hsla {
-        rgb(0x262626).into()
+        rgb(0x232323).into()
     }
 
     pub fn sidebar_item_hover() -> Hsla {
-        rgb(0x242424).into()
+        rgb(0x222222).into()
     }
 
     pub fn sidebar_item_active() -> Hsla {
-        rgb(0x2b2b2b).into()
+        rgb(0x2a2a2a).into()
     }
 
     pub fn composer_tray_bg() -> Hsla {
@@ -41,15 +41,15 @@ impl Theme {
     }
 
     pub fn composer_card_bg() -> Hsla {
-        rgb(0x262626).into()
+        rgb(0x1f1f1f).into()
     }
 
     pub fn composer_card_border() -> Hsla {
-        rgb(0x363636).into()
+        rgb(0x303030).into()
     }
 
     pub fn composer_control_hover() -> Hsla {
-        rgb(0x323232).into()
+        rgb(0x2c2c2c).into()
     }
 
     pub fn text_primary() -> Hsla {

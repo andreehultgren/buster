@@ -129,29 +129,54 @@ pub fn render_workspace(app: &BusterApp, cx: &mut Context<BusterApp>) -> impl In
                         )
                         .child(
                             div()
-                                .id("workspace-right-panel-btn")
-                                .size(px(26.0))
-                                .rounded(px(6.0))
                                 .flex()
+                                .flex_row()
                                 .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .when(right_panel_open, |button| {
-                                    button.bg(Theme::sidebar_item_active())
-                                })
-                                .hover(|style| style.bg(Theme::sidebar_item_hover()))
-                                .on_click(cx.listener(|app, _event, _window, cx| {
-                                    app.toggle_right_panel(cx);
-                                }))
+                                .gap(px(6.0))
                                 .child(
-                                    svg()
-                                        .path("icons/sidebar-right.svg")
-                                        .size(px(15.0))
-                                        .text_color(if right_panel_open {
-                                            Theme::icon_hover()
-                                        } else {
-                                            Theme::icon_default()
-                                        }),
+                                    div()
+                                        .id("workspace-quick-switcher-btn")
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(6.0))
+                                        .bg(Theme::composer_card_bg())
+                                        .border_1()
+                                        .border_color(Theme::divider())
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(Theme::sidebar_item_hover()))
+                                        .on_click(cx.listener(|app, _event, window, cx| {
+                                            app.open_command_palette(window, cx);
+                                        }))
+                                        .text_size(px(11.0))
+                                        .text_color(Theme::text_muted())
+                                        .child("⌘K"),
+                                )
+                                .child(
+                                    div()
+                                        .id("workspace-right-panel-btn")
+                                        .size(px(26.0))
+                                        .rounded(px(6.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .when(right_panel_open, |button| {
+                                            button.bg(Theme::sidebar_item_active())
+                                        })
+                                        .hover(|style| style.bg(Theme::sidebar_item_hover()))
+                                        .on_click(cx.listener(|app, _event, _window, cx| {
+                                            app.toggle_right_panel(cx);
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path("icons/sidebar-right.svg")
+                                                .size(px(15.0))
+                                                .text_color(if right_panel_open {
+                                                    Theme::icon_hover()
+                                                } else {
+                                                    Theme::icon_default()
+                                                }),
+                                        ),
                                 ),
                         ),
                 )
@@ -362,9 +387,8 @@ pub fn render_workspace(app: &BusterApp, cx: &mut Context<BusterApp>) -> impl In
                                 let (dot_color, subtitle, toggle_label, next_phase) = match phase {
                                     ProjectPhase::Scoping => (
                                         Theme::accent_caution(),
-                                        "Drilling requirements, safeguards, and acceptance criteria"
-                                            .to_string(),
-                                        "Skip to Execute",
+                                        "Define scope & safeguards".to_string(),
+                                        "Skip to Build",
                                         ProjectPhase::Executing,
                                     ),
                                     ProjectPhase::Executing => (
@@ -453,27 +477,10 @@ pub fn render_workspace(app: &BusterApp, cx: &mut Context<BusterApp>) -> impl In
                                                         .items_center()
                                                         .gap(px(8.0))
                                                         .child(
-                                                            div()
-                                                                .size(px(7.0))
-                                                                .flex_none()
-                                                                .rounded_full()
-                                                                .bg(header_dot_color),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .flex_none()
-                                                                .px(px(6.0))
-                                                                .py(px(1.0))
-                                                                .rounded(px(5.0))
-                                                                .bg(Theme::sidebar_item_active())
-                                                                .text_size(px(11.0))
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(Theme::text_primary())
-                                                                .child(format!(
-                                                                    "Step {}/6 · {}",
-                                                                    phase.step_index() + 1,
-                                                                    phase.label()
-                                                                )),
+                                                            render_phase_stepper(
+                                                                phase,
+                                                                header_dot_color,
+                                                            ),
                                                         )
                                                         .when_some(live_status_pill, |row, pill| {
                                                             row.child(
@@ -827,8 +834,80 @@ fn render_empty_state(project_name: String) -> impl IntoElement {
                         .child(format!("{project_name}?")),
                 ),
         )
+        .child(
+            div()
+                .text_size(px(12.5))
+                .text_color(Theme::text_subtle())
+                .child("Scope → Subagents → Dragonfly Review → Verified PR Stack  ·  ⌘K to jump"),
+        )
 }
 
+fn render_phase_stepper(
+    current: ProjectPhase,
+    active_dot_color: gpui::Hsla,
+) -> impl IntoElement {
+    const STEPS: [(ProjectPhase, &str); 6] = [
+        (ProjectPhase::Scoping, "Scope"),
+        (ProjectPhase::Executing, "Build"),
+        (ProjectPhase::Reviewing, "Review"),
+        (ProjectPhase::Stacking, "Stack"),
+        (ProjectPhase::Publishing, "Publish"),
+        (ProjectPhase::Completed, "Done"),
+    ];
+    let current_index = current.step_index();
+    div()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .children(STEPS.into_iter().enumerate().map(|(index, (_, label))| {
+            let is_current = index == current_index;
+            let is_done = index < current_index;
+            div()
+                .px(px(if is_current { 7.0 } else { 4.0 }))
+                .py(px(1.5))
+                .rounded(px(5.0))
+                .when(is_current, |pill| pill.bg(Theme::sidebar_item_active()))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .when(is_current, |pill| {
+                    pill.child(
+                        div()
+                            .size(px(6.0))
+                            .rounded_full()
+                            .bg(active_dot_color),
+                    )
+                })
+                .when(is_done, |pill| {
+                    pill.child(
+                        div()
+                            .size(px(5.0))
+                            .rounded_full()
+                            .bg(rgb(0x5fa876)),
+                    )
+                })
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(if is_current {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if is_current {
+                            Theme::text_primary()
+                        } else if is_done {
+                            Theme::text_secondary()
+                        } else {
+                            Theme::text_subtle()
+                        })
+                        .child(label),
+                )
+        }))
+}
 fn render_message_thread(
     app: &BusterApp,
     messages: Vec<ChatMessage>,
@@ -1488,11 +1567,13 @@ fn render_right_panel(
             let delete_id = project.id.clone();
             let is_archived = project.archived;
             let clear_project_id = project.id.clone();
+            let pipeline_snapshot = project.pipeline.clone();
             let has_temp = project
                 .subagents
                 .iter()
                 .any(|sub| sub.kind == SubagentKind::Temporary);
             panel
+                .child(render_pipeline_gates_inspector(pipeline_snapshot))
                 .when_some(project_spec, |section, spec| {
                     section.child(render_spec_inspector(spec))
                 })
@@ -1884,6 +1965,66 @@ fn render_right_panel(
                     section.child(inspector_row("MagicDNS", dns_name))
                 }),
         )
+}
+
+fn render_pipeline_gates_inspector(
+    pipeline: buster::state::ProjectPipelineState,
+) -> impl IntoElement {
+    let gates: [(&str, bool); 6] = [
+        ("Brain recalled", pipeline.brain_recalled),
+        ("Repo rules loaded", pipeline.repo_rules_summary.is_some()),
+        ("Dragonfly review passed", pipeline.review_passed),
+        ("User review sign-off", pipeline.user_review_approved),
+        ("PR stack verified", pipeline.stack_verified),
+        ("Published to GitHub", !pipeline.published_pr_urls.is_empty()),
+    ];
+    div()
+        .pt(px(8.0))
+        .border_t_1()
+        .border_color(Theme::divider())
+        .flex()
+        .flex_col()
+        .gap(px(5.0))
+        .child(
+            div()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(Theme::text_primary())
+                .child("Pipeline Gates"),
+        )
+        .children(gates.into_iter().map(|(label, passed)| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(7.0))
+                .child(
+                    div()
+                        .size(px(6.0))
+                        .rounded_full()
+                        .bg(if passed {
+                            rgb(0x5fa876).into()
+                        } else {
+                            Theme::text_disabled()
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(if passed {
+                            Theme::text_secondary()
+                        } else {
+                            Theme::text_subtle()
+                        })
+                        .child(label),
+                )
+        }))
+        .when(!pipeline.published_pr_urls.is_empty(), |section| {
+            section.child(inspector_row(
+                "Published PRs",
+                pipeline.published_pr_urls.join("\n"),
+            ))
+        })
 }
 
 fn render_spec_inspector(spec: ProjectSpec) -> impl IntoElement {

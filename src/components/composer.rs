@@ -71,18 +71,31 @@ pub fn render_composer(
                                 .child(
                                     div()
                                         .id("composer-access-btn")
-                                        .px(px(6.0))
+                                        .px(px(7.0))
                                         .py(px(3.0))
                                         .rounded(px(6.0))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
                                         .cursor_pointer()
                                         .hover(|style| style.bg(Theme::composer_control_hover()))
                                         .on_click(cx.listener(|app, _event, _window, cx| {
                                             app.cycle_access_level(cx);
                                         }))
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(access_color)
-                                        .child(access_label),
+                                        .child(
+                                            div()
+                                                .size(px(6.0))
+                                                .rounded_full()
+                                                .bg(access_color),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(access_color)
+                                                .child(access_label),
+                                        ),
                                 ),
                         )
                         .child(
@@ -147,7 +160,7 @@ pub fn render_composer(
                                 .child(
                                     div()
                                         .id("composer-effort-btn")
-                                        .px(px(6.0))
+                                        .px(px(7.0))
                                         .py(px(3.0))
                                         .rounded(px(6.0))
                                         .cursor_pointer()
@@ -155,9 +168,9 @@ pub fn render_composer(
                                         .on_click(cx.listener(|app, _event, _window, cx| {
                                             app.cycle_reasoning_effort(cx);
                                         }))
-                                        .text_size(px(13.0))
+                                        .text_size(px(12.5))
                                         .text_color(Theme::text_muted())
-                                        .child(effort_label),
+                                        .child(format!("Effort: {effort_label}")),
                                 )
                                 .child(
                                     div()
